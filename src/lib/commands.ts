@@ -6,6 +6,7 @@
 // editor. Commands must NOT be defined ad hoc in components.
 
 import { fuzzyScore } from "./fuzzy";
+import { effectiveBindings } from "./shortcuts";
 
 export type CommandCategory =
   | "File"
@@ -72,8 +73,14 @@ export interface RankedCommand {
 export class CommandRegistry {
   private commands = new Map<string, AppCommand>();
   private providers: Array<() => AppCommand[]> = [];
+  private shortcuts?: {
+    overrides: Record<string, string | null> | undefined;
+    byId: ReadonlyMap<string, string>;
+    byKey: ReadonlyMap<string, AppCommand>;
+  };
 
   register(commands: AppCommand[]): void {
+    this.shortcuts = undefined;
     for (const command of commands) {
       if (this.commands.has(command.id)) {
         throw new Error(`duplicate command id: ${command.id}`);
@@ -109,6 +116,24 @@ export class CommandRegistry {
       if (command.defaultShortcut) out.set(command.id, command.defaultShortcut);
     }
     return out;
+  }
+
+  /** Menus, the command palette and the keyboard all use the same lookup.
+   * Settings edits replace the overrides object, so typing needs no rebuild. */
+  bindings(overrides: Record<string, string | null> | undefined) {
+    if (this.shortcuts && this.shortcuts.overrides === overrides) return this.shortcuts;
+    const byId = effectiveBindings(this.defaultBindings(), overrides, this.commands);
+    const byKey = new Map<string, AppCommand>();
+    for (const [id, key] of byId) {
+      if (!byKey.has(key)) byKey.set(key, this.commands.get(id)!);
+    }
+    for (const command of this.commands.values()) {
+      for (const key of command.extraShortcuts ?? []) {
+        if (!byKey.has(key)) byKey.set(key, command);
+      }
+    }
+    this.shortcuts = { overrides, byId, byKey };
+    return this.shortcuts;
   }
 
   /**

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { JOIN_CONFIRM_THRESHOLD, joinNeedsConfirmation, joinRunLabel } from "../lib/joins";
 import * as api from "../lib/tauri";
@@ -44,14 +44,26 @@ export function JoinDialog({ onClose }: { onClose: () => void }) {
   const [dateEqual, setDateEqual] = useState(false);
   const [suffix, setSuffix] = useState(" (right)");
   const [preview, setPreview] = useState<JoinPreview | null>(null);
+  const previewRequest = useRef(0);
   const [confirmed, setConfirmed] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // ANY running derive job blocks: the store tracks a single derive slot,
   // and overwriting a running append/group-by job would orphan its
   // completion (the new document would never be adopted as a tab).
-  const running = derive != null;
+  const running = starting || derive != null;
   const right = tabs.find((t) => t.id === rightId);
+
+  const invalidate = () => {
+    previewRequest.current += 1;
+    setPreview(null);
+    setConfirmed(false);
+  };
+
+  useEffect(() => {
+    invalidate();
+  }, [meta?.id, meta?.revision, right?.id, right?.revision]);
 
   if (!meta) return null;
   if (others.length === 0) {
@@ -78,21 +90,22 @@ export function JoinDialog({ onClose }: { onClose: () => void }) {
     maxOutputRows: cap,
   });
 
-  const invalidate = () => {
-    setPreview(null);
-    setConfirmed(false);
-  };
-
   const runPreview = async () => {
     if (!right) return;
+    invalidate();
+    const request = previewRequest.current;
     setError(null);
     try {
-      setPreview(
-        await api.previewJoin(meta.id, right.id, buildSpec(null), meta.revision, right.revision),
+      const next = await api.previewJoin(
+        meta.id,
+        right.id,
+        buildSpec(null),
+        meta.revision,
+        right.revision,
       );
+      if (request === previewRequest.current) setPreview(next);
     } catch (e) {
-      setError(String(e));
-      setPreview(null);
+      if (request === previewRequest.current) setError(String(e));
     }
   };
 
@@ -100,9 +113,10 @@ export function JoinDialog({ onClose }: { onClose: () => void }) {
 
   const run = async () => {
     if (!right || !preview) return;
+    setStarting(true);
     setError(null);
     try {
-      const cap = confirmed || !overThreshold ? null : JOIN_CONFIRM_THRESHOLD;
+      const cap = confirmed ? null : JOIN_CONFIRM_THRESHOLD;
       const started = await api.startJoin(
         meta.id,
         right.id,
@@ -113,6 +127,8 @@ export function JoinDialog({ onClose }: { onClose: () => void }) {
       trackDerive(started.jobId, started.docId, "join");
     } catch (e) {
       setError(String(e));
+    } finally {
+      setStarting(false);
     }
   };
 

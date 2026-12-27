@@ -90,7 +90,7 @@ pub fn serialize_selection(
             quote_style,
             line_ending,
         } => {
-            let byte = crate::util::delimiter_to_byte(delimiter);
+            let byte = crate::util::checked_delimiter(delimiter)?;
             delimited(
                 doc,
                 rows_abs,
@@ -163,6 +163,12 @@ fn json_objects(
     headers: &[String],
     lines: bool,
 ) -> AppResult<String> {
+    let mut keys = std::collections::HashSet::new();
+    if let Some(name) = headers.iter().find(|name| !keys.insert(name.as_str())) {
+        return Err(AppError::invalid(format!(
+            "duplicate JSON key {name:?} — rename the columns or copy as JSON arrays"
+        )));
+    }
     let mut out = String::new();
     if !lines {
         out.push_str("[\n");
@@ -361,6 +367,21 @@ mod tests {
         for row in rows {
             assert!(serde_json::from_str::<serde_json::Value>(row).is_ok());
         }
+    }
+
+    #[test]
+    fn json_objects_reject_duplicate_keys_instead_of_losing_a_cell() {
+        let d = doc("id,id\n1,2");
+        for format in [CopyFormat::JsonObjects, CopyFormat::JsonLines] {
+            let result = serialize_selection(&d, &[0], &[0, 1], false, &format);
+            assert!(result.unwrap_err().to_string().contains("duplicate"));
+            assert!(serialize_selection(&d, &[0], &[1], false, &format).is_ok());
+        }
+        let array = serialize_selection(&d, &[0], &[0, 1], false, &CopyFormat::JsonArrays).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<Vec<String>>>(&array).unwrap()[0],
+            ["1", "2"]
+        );
     }
 
     #[test]

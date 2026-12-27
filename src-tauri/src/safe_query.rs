@@ -286,7 +286,7 @@ pub fn connect_with_sources(
     documents: &[(String, SharedDocument)],
     sources: &[(String, SharedTabular)],
 ) -> AppResult<Connection> {
-    let conn = match path {
+    let mut conn = match path {
         Some(p) => {
             let canonical = approved.check(p)?;
             open_readonly_approved(&canonical)?
@@ -317,7 +317,7 @@ pub fn connect_with_sources(
 /// authorizer installed). Internal fast path for the F35 browser, which
 /// approves once and opens several connections against the same file.
 pub(crate) fn open_guarded(canonical: &Path) -> AppResult<Connection> {
-    let conn = open_readonly_approved(canonical)?;
+    let mut conn = open_readonly_approved(canonical)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     cap_value_size(&conn);
     conn.authorizer(Some(authorize))?;
@@ -348,14 +348,14 @@ fn cap_value_size(conn: &Connection) {
 
 /// Poll `token` every few thousand SQLite VM steps; a cancelled token aborts
 /// the running statement with `SQLITE_INTERRUPT` → [`AppError::Cancelled`].
-pub fn install_cancel_handler(conn: &Connection, token: CancelToken) -> AppResult<()> {
+pub fn install_cancel_handler(conn: &mut Connection, token: CancelToken) -> AppResult<()> {
     conn.progress_handler(PROGRESS_STEP_OPS, Some(move || token.is_cancelled()))?;
     Ok(())
 }
 
 /// Remove a previously installed cancellation poll (used when a connection
 /// outlives the job that opened it, e.g. the F35 table backing).
-pub fn clear_cancel_handler(conn: &Connection) -> AppResult<()> {
+pub fn clear_cancel_handler(conn: &mut Connection) -> AppResult<()> {
     conn.progress_handler(0, None::<fn() -> bool>)?;
     Ok(())
 }
@@ -409,7 +409,7 @@ pub fn run_select(
             "only read-only statements can run against a database opened in CEESVEE",
         ));
     }
-    let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     if columns.is_empty() {
         return Err(AppError::invalid("the statement returns no columns"));
     }
@@ -717,7 +717,7 @@ unsafe impl VTabCursor for DocCursor {
         let cell = row
             .and_then(|r| r.get(i as usize))
             .map_or("", String::as_str);
-        ctx.set_result(&cell)
+        ctx.set_result(cell)
     }
 
     fn rowid(&self) -> rusqlite::Result<i64> {
@@ -729,26 +729,48 @@ fn module_err(msg: &str) -> rusqlite::Error {
     rusqlite::Error::ModuleError(msg.to_string())
 }
 
-/// Build a `CREATE TABLE` declaration (all-TEXT columns) from raw column
-/// names: control characters stripped, empty names replaced positionally,
-/// duplicates disambiguated — without touching the underlying source.
-fn text_table_decl(names: &[String]) -> rusqlite::Result<Cow<'static, CStr>> {
-    let mut used: Vec<String> = Vec::with_capacity(names.len());
-    let mut decl = String::from("CREATE TABLE x(");
-    for (i, header) in names.iter().enumerate() {
-        let base: String = header.chars().filter(|c| *c != '\0').collect();
+/// SQLite compares identifiers case-insensitively for ASCII. Keep the
+/// first spelling and disambiguate subsequent names in source order.
+pub(crate) fn unique_column_name(used: &[String], base: &str) -> String {
+    if !used.iter().any(|u| u.eq_ignore_ascii_case(base)) {
+        return base.to_string();
+    }
+    for i in 2.. {
+        let candidate = format!("{base} ({i})");
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
+            return candidate;
+        }
+    }
+    unreachable!("the loop above always returns");
+}
+
+/// Keep schema-browser names identical to the names SQLite accepts.
+pub(crate) fn column_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut used = Vec::new();
+    for (i, header) in names.enumerate() {
+        let base = header.replace('\0', "");
         let base = if base.is_empty() {
             format!("column_{}", i + 1)
         } else {
             base
         };
-        let name = crate::derived::unique_column_name(&used, &base);
-        used.push(name.clone());
+        used.push(unique_column_name(&used, &base));
+    }
+    used
+}
+
+/// Build a `CREATE TABLE` declaration (all-TEXT columns) from raw column
+/// names: control characters stripped, empty names replaced positionally,
+/// duplicates disambiguated — without touching the underlying source.
+fn text_table_decl(names: &[String]) -> rusqlite::Result<Cow<'static, CStr>> {
+    let names = column_names(names.iter().map(String::as_str));
+    let mut decl = String::from("CREATE TABLE x(");
+    for (i, name) in names.iter().enumerate() {
         if i > 0 {
             decl.push_str(", ");
         }
         decl.push('"');
-        decl.push_str(&escape_double_quote(&name));
+        decl.push_str(&escape_double_quote(name));
         decl.push_str("\" TEXT");
     }
     decl.push(')');
@@ -1192,11 +1214,11 @@ mod tests {
     fn progress_handler_interrupts_long_statements() {
         let dir = tempfile::tempdir().unwrap();
         let (approved, path) = approved_db(dir.path());
-        let conn = connect(&approved, Some(&path), &[]).unwrap();
+        let mut conn = connect(&approved, Some(&path), &[]).unwrap();
         let registry = JobRegistry::default();
         let ctx = registry.begin("test", None, |_| {});
         registry.cancel(ctx.id);
-        install_cancel_handler(&conn, ctx.cancel_token()).unwrap();
+        install_cancel_handler(&mut conn, ctx.cancel_token()).unwrap();
         // A cross join big enough that the VM must poll the handler.
         let result: Result<i64, _> = conn
             .query_row(
@@ -1209,7 +1231,7 @@ mod tests {
         assert!(matches!(result, Err(AppError::Cancelled)));
 
         // Clearing the handler makes the connection usable again.
-        clear_cancel_handler(&conn).unwrap();
+        clear_cancel_handler(&mut conn).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .unwrap();

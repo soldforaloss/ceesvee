@@ -34,11 +34,11 @@ use crate::dictionary::{
 };
 use crate::document::{ChangeSummary, Document};
 use crate::dto::{
-    BackupPolicy, CellRect, ColumnSummary, DocumentMeta, EncodingCompatibility,
+    BackupPolicy, CellRect, ColumnKind, ColumnSummary, DocumentMeta, EncodingCompatibility,
     EncodingIncompatibility, ExcelExportOptions, ExcelSheetExport, ExportOptions, ExportScope,
-    ExternalChange, FileFingerprint, FilterGroup, FindMatch, FindOptions, IndexedOpenStart,
-    JsonExportOptions, OpenOptions, ReparsePreview, ReplaceResult, RowsResponse, ScopeCounts,
-    SelectionStats, SortKey, SplitOptions,
+    ExternalChange, FileFingerprint, FilterGroup, FindOptions, IndexedOpenStart, JsonExportOptions,
+    OpenOptions, ReparsePreview, ReplaceResult, RowsResponse, ScopeCounts, SelectionStats, SortKey,
+    SplitOptions,
 };
 use crate::error::{AppError, AppResult};
 use crate::excel::{
@@ -158,14 +158,51 @@ async fn parse_file(
     delimiter: Option<u8>,
     encoding: Option<&'static encoding_rs::Encoding>,
 ) -> AppResult<(ParsedFile, Option<FileFingerprint>)> {
+    parse_source_file(path, delimiter, encoding, None).await
+}
+
+/// Save As can turn an ordinary tab into a gzip file. Reparse and recovery
+/// must decode the same CSV bytes as an initial archive open.
+fn read_source_bytes(path: &Path) -> AppResult<Vec<u8>> {
+    use std::io::Read;
+    if archive::is_gzip_path(path) {
+        let dir = tempfile::tempdir()?;
+        let csv = archive::extract_gzip(path, dir.path(), false, &mut |_| Ok(()))?;
+        return Ok(std::fs::read(csv)?);
+    }
+    let mut bytes = Vec::new();
+    util::regular_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+async fn parse_source_file(
+    path: PathBuf,
+    delimiter: Option<u8>,
+    encoding: Option<&'static encoding_rs::Encoding>,
+    dialect: Option<CsvDialectOptions>,
+) -> AppResult<(ParsedFile, Option<FileFingerprint>)> {
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path)?;
         let fingerprint = util::stat_fingerprint(&path);
-        let settings = ParseSettings {
-            delimiter,
-            encoding,
+        let bytes = read_source_bytes(&path)?;
+        if fingerprint != util::stat_fingerprint(&path) {
+            return Err(AppError::invalid(
+                "the file changed while it was being read",
+            ));
+        }
+        let parsed = match dialect {
+            Some(d) => {
+                let parsed = dialect::parse_with_dialect(&bytes, &d)?;
+                dialect::into_parsed_file(parsed, &d).0
+            }
+            None => parse(
+                &bytes,
+                &ParseSettings {
+                    delimiter,
+                    encoding,
+                },
+            )?,
         };
-        Ok((parse(&bytes, &settings)?, fingerprint))
+        Ok((parsed, fingerprint))
     })
     .await
     .map_err(|e| AppError::Other(format!("background task failed: {e}")))?
@@ -195,7 +232,11 @@ pub async fn open_file(
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
     let options = options.unwrap_or_default();
-    let opt_delim = options.delimiter.as_deref().map(util::delimiter_to_byte);
+    let opt_delim = options
+        .delimiter
+        .as_deref()
+        .map(util::checked_delimiter)
+        .transpose()?;
     let opt_enc = options.encoding.as_deref().map(encoding::from_name);
     let forced_header = options.has_header_row;
 
@@ -234,22 +275,21 @@ pub async fn open_file(
 /// document has a source file. Best-effort — journaling never blocks opens.
 fn attach_journal_if_enabled(app: &tauri::AppHandle, doc: &mut Document) {
     let Ok(dir) = settings_dir(app) else { return };
-    let settings = settings::load_settings(&dir);
-    if !settings.recovery_enabled {
-        return;
+    attach_journal_from_settings(&dir, doc);
+}
+
+fn attach_journal_from_settings(dir: &Path, doc: &mut Document) {
+    if !doc.has_journal() && doc.path.is_some() && settings::load_settings(dir).recovery_enabled {
+        create_journal(&dir.join("recovery"), doc);
     }
-    let meta = doc.meta();
-    if meta.path.is_none() {
-        return;
-    }
-    let Ok(recovery) = recovery_dir(app) else {
-        return;
-    };
+}
+
+fn create_journal(recovery: &Path, doc: &mut Document) {
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = recovery.join(format!("{}-{epoch}.journal", meta.id));
+    let path = recovery.join(format!("{}-{epoch}.journal", doc.id));
     if let Ok(writer) = journal::JournalWriter::create(path, &doc.journal_header()) {
         doc.attach_journal(writer);
     }
@@ -352,7 +392,11 @@ pub async fn open_archive_document(
 
     match mode.as_str() {
         "editable" => {
-            let opt_delim = options.delimiter.as_deref().map(util::delimiter_to_byte);
+            let opt_delim = options
+                .delimiter
+                .as_deref()
+                .map(util::checked_delimiter)
+                .transpose()?;
             let opt_enc = options.encoding.as_deref().map(encoding::from_name);
             let forced_header = options.has_header_row;
             let app_for_job = app.clone();
@@ -397,7 +441,11 @@ pub async fn open_archive_document(
                         .unwrap_or(0);
                     ctx.set_total(total);
                     let settings = index::IndexSettings {
-                        delimiter: options.delimiter.as_deref().map(util::delimiter_to_byte),
+                        delimiter: options
+                            .delimiter
+                            .as_deref()
+                            .map(util::checked_delimiter)
+                            .transpose()?,
                         encoding: options.encoding.as_deref().map(encoding::from_name),
                         has_header_row: options.has_header_row,
                         chunk_size: 0,
@@ -469,7 +517,11 @@ pub async fn start_open_indexed(
             // scanning, the external-change watcher flags it afterwards.
             let fingerprint = util::stat_fingerprint(&source);
             let settings = index::IndexSettings {
-                delimiter: options.delimiter.as_deref().map(util::delimiter_to_byte),
+                delimiter: options
+                    .delimiter
+                    .as_deref()
+                    .map(util::checked_delimiter)
+                    .transpose()?,
                 encoding: options.encoding.as_deref().map(encoding::from_name),
                 has_header_row: options.has_header_row,
                 chunk_size: 0,
@@ -491,6 +543,33 @@ pub async fn start_open_indexed(
     Ok(IndexedOpenStart { job_id, doc_id })
 }
 
+fn apply_columnar_schemas(doc: &mut Document, schemas: Vec<ColumnSchema>) {
+    for generated in schemas {
+        // Native declarations were installed at open and the user may have
+        // customized or removed them since. Only the null tokens are new.
+        if generated.null_tokens.is_empty() {
+            continue;
+        }
+        let mut schema = doc
+            .schema()
+            .column(&generated.column_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                ColumnSchema::new(
+                    generated.column_id,
+                    generated.name,
+                    crate::schema::LogicalType::Text,
+                )
+            });
+        for token in generated.null_tokens {
+            if !schema.null_tokens.contains(&token) {
+                schema.null_tokens.push(token);
+            }
+        }
+        doc.set_column_schema(schema);
+    }
+}
+
 /// Materialise an indexed document into a fully editable in-memory document
 /// (F10 convert-to-editable). Re-runs the memory estimate first; pass `force`
 /// to convert anyway. Runs as a job (progress = rows, cancellable).
@@ -509,6 +588,13 @@ pub async fn start_convert_to_editable(
             return Err(AppError::invalid("document is already editable"));
         }
         if !force {
+            let minimum = crate::document::grid_bytes(doc.n_rows(), doc.n_cols());
+            if minimum > index::MEMORY_DECISION_THRESHOLD {
+                return Err(AppError::invalid(format!(
+                    "the cells alone would take at least {} MiB — export a slice instead, or convert anyway",
+                    minimum / (1024 * 1024)
+                )));
+            }
             // F32 columnar documents carry their own open-time estimate (the
             // CSV sampler cannot read a binary parquet/arrow file).
             if let Some(columnar) = doc.columnar_handle() {
@@ -582,9 +668,7 @@ pub async fn start_convert_to_editable(
             doc.check_revision(revision)?;
             doc.make_editable(rows)?;
             if let Some(schemas) = schemas {
-                for schema in schemas {
-                    doc.set_column_schema(schema);
-                }
+                apply_columnar_schemas(&mut doc, schemas);
                 // F32: the editable rows no longer mirror the binary
                 // parquet/arrow file — cut the path so a subsequent Save can
                 // never write CSV bytes over the columnar source. The
@@ -593,6 +677,8 @@ pub async fn start_convert_to_editable(
                 doc.path = None;
                 doc.set_fingerprint(None);
                 doc.mark_derived_unsaved();
+            } else if doc.path.is_some() {
+                attach_journal_if_enabled(&app, &mut doc);
             }
             Ok(())
         })
@@ -601,9 +687,19 @@ pub async fn start_convert_to_editable(
     Ok(job_id)
 }
 
+fn reindex_settings(doc: &Document) -> index::IndexSettings {
+    let meta = doc.meta();
+    index::IndexSettings {
+        has_header_row: Some(meta.has_header_row),
+        encoding: Some(encoding::from_name(&meta.encoding)),
+        delimiter: Some(util::delimiter_to_byte(&meta.delimiter)),
+        ..Default::default()
+    }
+}
+
 /// Rebuild an indexed document's record index from its file (the reload path
-/// after an external change). Encoding and delimiter are re-detected; the
-/// header choice is kept. Runs as a job (progress = bytes, cancellable).
+/// after an external change), keeping the effective parse settings.
+/// Runs as a job (progress = bytes, cancellable).
 #[tauri::command]
 pub async fn start_reindex(
     doc_id: u64,
@@ -612,7 +708,7 @@ pub async fn start_reindex(
     jobs: State<'_, JobRegistry>,
 ) -> AppResult<u64> {
     let handle = doc_handle(&state, doc_id)?;
-    let (path, has_header) = {
+    let (path, settings, expected_revision) = {
         let doc = handle.read().map_err(poisoned)?;
         if doc.is_editable() {
             return Err(AppError::invalid(
@@ -630,7 +726,7 @@ pub async fn start_reindex(
             .path
             .clone()
             .ok_or_else(|| AppError::invalid("document has no file to reload"))?;
-        (path, doc.has_header_row())
+        (path, reindex_settings(&doc), doc.revision())
     };
     let cache_root = index_cache_root(&app)?;
 
@@ -641,27 +737,14 @@ pub async fn start_reindex(
             let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             ctx.set_total(total);
             let fingerprint = util::stat_fingerprint(&path);
-            let settings = index::IndexSettings {
-                has_header_row: Some(has_header),
-                ..Default::default()
-            };
             let indexed = index::build_index(&path, &cache_root, &settings, &mut |delta| {
                 ctx.advance(delta)
             })?;
 
             let mut doc = handle.write().map_err(poisoned)?;
-            let mut fresh = Document::from_index(doc_id, Some(path.clone()), indexed);
-            // Continue the revision sequence so anything captured against the
-            // old incarnation can never accidentally match the new one.
-            fresh.set_revision(doc.revision() + 1);
-            fresh.set_fingerprint(fingerprint);
-            // Schema entries key on stable IDs, which restart positionally on
-            // a reload — they re-attach to the same columns (F31). The data
-            // dictionary (F38) carries across on the same principle.
-            fresh.inherit_schema(&doc);
-            fresh.inherit_dictionary(&doc);
-            *doc = fresh;
-            Ok(())
+            ctx.check()?;
+            let fresh = Document::from_index(doc_id, Some(path), indexed);
+            replace_document(&mut doc, fresh, expected_revision, fingerprint)
         })
         .await;
     });
@@ -679,6 +762,7 @@ pub async fn preview_reparse(
     state: Db<'_>,
 ) -> AppResult<ReparsePreview> {
     let (path, current) = read_doc(&state, doc_id, |doc| {
+        doc.ensure_editable()?;
         let path = doc
             .path
             .clone()
@@ -686,7 +770,11 @@ pub async fn preview_reparse(
         Ok((path, CurrentInterpretation::of(doc)))
     })?;
 
-    let opt_delim = options.delimiter.as_deref().map(util::delimiter_to_byte);
+    let opt_delim = options
+        .delimiter
+        .as_deref()
+        .map(util::checked_delimiter)
+        .transpose()?;
     let opt_enc = options.encoding.as_deref().map(encoding::from_name);
     let (parsed, _) = parse_file(path, opt_delim, opt_enc).await?;
     let has_header = options.has_header_row.unwrap_or(current.has_header_row);
@@ -705,10 +793,11 @@ pub async fn apply_reparse(
     doc_id: u64,
     options: OpenOptions,
     expected_revision: u64,
+    preserve_dialect: Option<bool>,
     app: tauri::AppHandle,
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
-    let (path, current_header) = read_doc(&state, doc_id, |doc| {
+    let (path, current_header, dialect) = read_doc(&state, doc_id, |doc| {
         // Indexed documents reload through `start_reindex` (streaming), never
         // by materialising the whole file here.
         doc.ensure_editable()?;
@@ -717,45 +806,30 @@ pub async fn apply_reparse(
             .path
             .clone()
             .ok_or_else(|| AppError::invalid("document has no file to reopen"))?;
-        Ok((path, doc.has_header_row()))
+        let dialect = if preserve_dialect.unwrap_or(false) {
+            doc.dialect().cloned()
+        } else {
+            None
+        };
+        Ok((path, doc.has_header_row(), dialect))
     })?;
 
-    let opt_delim = options.delimiter.as_deref().map(util::delimiter_to_byte);
+    let opt_delim = options
+        .delimiter
+        .as_deref()
+        .map(util::checked_delimiter)
+        .transpose()?;
     let opt_enc = options.encoding.as_deref().map(encoding::from_name);
-    let (parsed, fingerprint) = parse_file(path.clone(), opt_delim, opt_enc).await?;
+    let (parsed, fingerprint) =
+        parse_source_file(path.clone(), opt_delim, opt_enc, dialect.clone()).await?;
     let has_header = options.has_header_row.unwrap_or(current_header);
 
     write_doc(&state, doc_id, |doc| {
-        // Re-check under the write lock: an edit may have landed while the
-        // file was being parsed.
-        doc.check_revision(expected_revision)?;
-        // A journal against the OLD interpretation must not survive (its
-        // replay would target coordinates that no longer exist), and merely
-        // dropping the writer would leave the file to be offered as a
-        // recovery on the next startup.
-        if let Some(journal) = doc.take_journal() {
-            journal.delete();
-        }
         let mut fresh = Document::from_parsed(doc_id, Some(path), parsed, has_header);
-        // Continue the revision sequence so anything captured against the old
-        // incarnation can never accidentally match the new one.
-        fresh.set_revision(doc.revision() + 1);
-        fresh.set_fingerprint(fingerprint);
-        // Schema entries key on stable IDs, which restart positionally on a
-        // reparse — they re-attach to the same columns (F31). The data
-        // dictionary (F38) carries across on the same principle.
-        fresh.inherit_schema(doc);
-        fresh.inherit_dictionary(doc);
-        // F40 annotations are NOT held on the document: they live in the
-        // doc_id-keyed AnnotationRegistry, so this whole-document swap preserves
-        // them automatically. They re-resolve against the fresh content on the
-        // next read; the front end calls `annotations_rematch` after a reparse
-        // to surface any newly-ambiguous / orphaned annotations for review.
-        // Journaling continues against the NEW interpretation.
-        attach_journal_if_enabled(&app, &mut fresh);
-        let meta = fresh.meta();
-        *doc = fresh;
-        Ok(meta)
+        fresh.set_dialect(dialect);
+        replace_document(doc, fresh, expected_revision, fingerprint)?;
+        attach_journal_if_enabled(&app, doc);
+        Ok(doc.meta())
     })
 }
 
@@ -774,21 +848,17 @@ pub async fn start_follow(
     if !source.is_file() {
         return Err(AppError::invalid("not a file"));
     }
-    let start_metadata = std::fs::metadata(&source)?;
-    let start_offset = start_metadata.len();
-    let identity = follow::FileIdentity::of(&start_metadata);
-    let (parsed, fingerprint) = parse_file(source.clone(), None, None).await?;
-    let delimiter = parsed.delimiter;
-    let has_header = looks_like_header(&parsed.records);
+    let start =
+        tauri::async_runtime::spawn_blocking(move || follow::open_snapshot(Path::new(&path)))
+            .await
+            .map_err(|e| AppError::Other(format!("background task failed: {e}")))??;
+    let delimiter = start.parsed.delimiter;
+    let has_header = looks_like_header(&start.parsed.records);
 
     let mut guard = lock(&state)?;
     let id = guard.alloc_id();
-    let mut doc = Document::from_parsed(id, Some(source.clone()), parsed, has_header);
-    // Appended records are validated against the OPENED encoding; only the
-    // UTF-8 family can be checked byte-exactly (ASCII appends to a legacy
-    // single-byte file pass the NUL catch-all instead).
-    let require_utf8 = doc.encoding_name().eq_ignore_ascii_case("UTF-8");
-    doc.set_fingerprint(fingerprint);
+    let mut doc = Document::from_parsed(id, Some(source.clone()), start.parsed, has_header);
+    doc.set_fingerprint(start.fingerprint);
     doc.set_follow(true);
     let n_cols = doc.n_cols();
     let meta = doc.meta();
@@ -802,12 +872,13 @@ pub async fn start_follow(
         follow::WatcherConfig {
             doc_id: id,
             path: source,
-            start_offset,
+            start_offset: start.offset,
             delimiter,
             n_cols,
-            identity,
-            require_utf8,
+            identity: start.identity,
         },
+        start.parser,
+        start.opening,
     );
     follows.insert(id, control);
     Ok(meta)
@@ -845,21 +916,21 @@ pub fn set_row_range_filter(
     })
 }
 
-/// Stop following: the watcher exits, its file handle closes, and the
-/// document stays open as a read-only snapshot.
+/// Stop following and enable editing. An incomplete or changed snapshot
+/// has no destination until the user chooses one with Save As.
 #[tauri::command]
 pub fn stop_follow(
     doc_id: u64,
+    app: tauri::AppHandle,
     state: Db<'_>,
     follows: State<'_, FollowRegistry>,
 ) -> AppResult<()> {
-    follows.stop(doc_id);
-    if let Ok(handle) = doc_handle(&state, doc_id) {
-        if let Ok(mut doc) = handle.write() {
-            doc.set_follow(false);
+    write_doc(&state, doc_id, |doc| {
+        if follows.finish(doc)? && doc.path.is_some() {
+            attach_journal_if_enabled(&app, doc);
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // ----- advanced dialect / preamble import (F18) -----------------------------------
@@ -870,20 +941,50 @@ pub fn stop_follow(
 #[tauri::command]
 pub async fn preview_dialect(
     doc_id: u64,
-    dialect: CsvDialectOptions,
+    mut dialect: CsvDialectOptions,
     state: Db<'_>,
 ) -> AppResult<DialectPreview> {
     let path = read_doc(&state, doc_id, |doc| {
+        doc.ensure_editable()?;
+        dialect
+            .encoding
+            .get_or_insert_with(|| doc.encoding_name().to_string());
         doc.path
             .clone()
             .ok_or_else(|| AppError::invalid("document has no file to reinterpret"))
     })?;
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = std::fs::read(&path)?;
+        let bytes = read_source_bytes(&path)?;
         dialect::preview(&bytes, &dialect)
     })
     .await
     .map_err(|e| AppError::Other(format!("background task failed: {e}")))?
+}
+
+/// Commit only if no edit, conversion, Save As or reload raced the parse.
+/// Column IDs restart positionally. Schema and dictionary follow those IDs,
+/// while annotations remain owned by the document-ID keyed registry.
+fn replace_document(
+    doc: &mut Document,
+    mut fresh: Document,
+    expected_revision: u64,
+    fingerprint: Option<FileFingerprint>,
+) -> AppResult<()> {
+    doc.check_revision(expected_revision)?;
+    if doc.path != fresh.path {
+        return Err(AppError::invalid("the document path changed during reload"));
+    }
+    // A journal against the old interpretation would replay at stale row
+    // coordinates. Remove it only after all commit checks have passed.
+    if let Some(journal) = doc.take_journal() {
+        journal.delete();
+    }
+    fresh.set_revision(doc.revision() + 1);
+    fresh.set_fingerprint(fingerprint);
+    fresh.inherit_schema(doc);
+    fresh.inherit_dictionary(doc);
+    *doc = fresh;
+    Ok(())
 }
 
 /// Re-read the document's file under the previewed dialect, replacing the
@@ -895,37 +996,32 @@ pub async fn preview_dialect(
 #[tauri::command]
 pub async fn apply_dialect(
     doc_id: u64,
-    dialect: CsvDialectOptions,
+    mut dialect: CsvDialectOptions,
     expected_revision: u64,
+    app: tauri::AppHandle,
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
     let path = read_doc(&state, doc_id, |doc| {
         doc.ensure_editable()?;
         doc.check_revision(expected_revision)?;
+        dialect
+            .encoding
+            .get_or_insert_with(|| doc.encoding_name().to_string());
         doc.path
             .clone()
             .ok_or_else(|| AppError::invalid("document has no file to reinterpret"))
     })?;
 
-    let path_for_parse = path.clone();
-    let (parsed_file, has_headers) =
-        tauri::async_runtime::spawn_blocking(move || -> AppResult<_> {
-            let bytes = std::fs::read(&path_for_parse)?;
-            let parsed = dialect::parse_with_dialect(&bytes, &dialect)?;
-            Ok(dialect::into_parsed_file(parsed, &dialect))
-        })
-        .await
-        .map_err(|e| AppError::Other(format!("background task failed: {e}")))??;
-    let fingerprint = util::stat_fingerprint(&path);
+    let (parsed_file, fingerprint) =
+        parse_source_file(path.clone(), None, None, Some(dialect.clone())).await?;
 
     write_doc(&state, doc_id, |doc| {
-        doc.check_revision(expected_revision)?;
+        let has_headers = dialect.header_row_index.is_some();
         let mut fresh = Document::from_parsed(doc_id, Some(path), parsed_file, has_headers);
-        fresh.set_revision(doc.revision() + 1);
-        fresh.set_fingerprint(fingerprint);
-        let meta = fresh.meta();
-        *doc = fresh;
-        Ok(meta)
+        fresh.set_dialect(Some(dialect));
+        replace_document(doc, fresh, expected_revision, fingerprint)?;
+        attach_journal_if_enabled(&app, doc);
+        Ok(doc.meta())
     })
 }
 
@@ -973,9 +1069,18 @@ pub fn new_document(
     cols: Option<usize>,
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
+    let rows = rows.unwrap_or(50);
+    let cols = cols.unwrap_or(4).max(1);
+    // Include header, ID and revision storage even on a zero-row sheet.
+    if crate::document::grid_bytes(rows.saturating_add(4), cols) > index::MEMORY_DECISION_THRESHOLD
+    {
+        return Err(AppError::invalid(
+            "the new table is too large to create in memory",
+        ));
+    }
     let mut guard = lock(&state)?;
     let id = guard.alloc_id();
-    let doc = Document::new_empty(id, cols.unwrap_or(4), rows.unwrap_or(50));
+    let doc = Document::new_empty(id, cols, rows);
     let meta = doc.meta();
     guard.insert(doc);
     Ok(meta)
@@ -985,6 +1090,7 @@ pub fn new_document(
 #[tauri::command]
 pub fn close_document(
     doc_id: u64,
+    expected_revision: u64,
     state: Db<'_>,
     diagnostics_cache: State<'_, DiagnosticsCache>,
     profile_cache: State<'_, ProfileCache>,
@@ -1001,18 +1107,19 @@ pub fn close_document(
     highlight_store: State<'_, HighlightStore>,
     follows: State<'_, FollowRegistry>,
 ) -> AppResult<()> {
-    // Closing a followed tab stops its watcher and releases the handle.
-    follows.stop(doc_id);
-    // A clean close deletes the crash-recovery journal (F16): there is
-    // nothing left to recover once the user closed the tab deliberately.
-    if let Ok(handle) = doc_handle(&state, doc_id) {
-        if let Ok(mut doc) = handle.write() {
-            if let Some(journal) = doc.take_journal() {
-                journal.delete();
-            }
+    // A newer edit may have landed while the discard prompt was open.
+    // A live read-only stream can advance safely because it has no edits.
+    write_doc(&state, doc_id, |doc| {
+        if doc.is_dirty() {
+            doc.check_revision(expected_revision)?;
         }
-    }
-    lock(&state)?.remove(doc_id);
+        lock(&state)?.remove(doc_id);
+        if let Some(journal) = doc.take_journal() {
+            journal.delete();
+        }
+        Ok(())
+    })?;
+    follows.stop(doc_id);
     diagnostics_cache.remove(doc_id);
     profile_cache.remove_doc(doc_id);
     schema_scan_cache.remove_doc(doc_id);
@@ -1644,14 +1751,21 @@ pub fn list_recovery_sessions(app: tauri::AppHandle) -> AppResult<Vec<Recoverabl
 /// recovery directory — never delete or read arbitrary files.
 fn checked_journal_path(app: &tauri::AppHandle, journal_path: &str) -> AppResult<PathBuf> {
     let dir = recovery_dir(app)?;
-    let path = PathBuf::from(journal_path);
+    checked_recovery_file(&dir, Path::new(journal_path))
+}
+
+fn checked_recovery_file(dir: &Path, path: &Path) -> AppResult<PathBuf> {
     let canonical_dir = dir
         .canonicalize()
         .map_err(|_| AppError::invalid("no recovery data"))?;
     let canonical = path
         .canonicalize()
         .map_err(|_| AppError::invalid("that recovery session no longer exists"))?;
-    if !canonical.starts_with(&canonical_dir) {
+    if canonical.parent() != Some(canonical_dir.as_path())
+        || canonical.extension().and_then(|ext| ext.to_str()) != Some("journal")
+        || !path.symlink_metadata()?.is_file()
+        || journal::is_active(&canonical)
+    {
         return Err(AppError::invalid("not a recovery journal"));
     }
     Ok(canonical)
@@ -1688,25 +1802,9 @@ pub async fn recover_session(
         ));
     }
 
-    let delimiter = header.delimiter.clone();
-    let encoding_name = header.encoding.clone();
-    let source_for_parse = source.clone();
-    let (parsed, fingerprint) = parse_file(
-        source_for_parse,
-        Some(util::delimiter_to_byte(&delimiter)),
-        Some(encoding::from_name(&encoding_name)),
-    )
-    .await?;
-
     let id = lock(&state)?.alloc_id();
-    let mut doc = Document::from_parsed(
-        id,
-        (!open_copy).then(|| source.clone()),
-        parsed,
-        header.has_header_row,
-    );
+    let mut doc = recover_baseline(id, &header, open_copy).await?;
     if !open_copy {
-        doc.set_fingerprint(fingerprint);
         // Journal onward from the recovered baseline BEFORE replay, so the
         // replayed operations are immediately protected again.
         attach_journal_if_enabled(&app, &mut doc);
@@ -1714,18 +1812,73 @@ pub async fn recover_session(
         doc.mark_derived_unsaved();
     }
     let applied = tauri::async_runtime::spawn_blocking(move || -> AppResult<(Document, usize)> {
-        let applied = doc.replay_journal_records(&records)?;
+        let applied = doc.replay_journal_records(&records).inspect_err(|_| {
+            // A partial replay isn't a second valid recovery session.
+            if let Some(writer) = doc.take_journal() {
+                writer.delete();
+            }
+        })?;
         Ok((doc, applied))
     })
     .await
     .map_err(|e| AppError::Other(format!("background task failed: {e}")))?;
     let (doc, _applied) = applied?;
     let meta = doc.meta();
-    lock(&state)?.insert(doc);
-    // Replay succeeded and the work now lives in a (journaled) document:
-    // the old journal is done.
-    let _ = std::fs::remove_file(&journal_file);
+    let dir = settings_dir(&app)?;
+    let protected = {
+        let mut guard = lock(&state)?;
+        register_recovered(&dir, &mut guard, doc)
+    };
+    // Open Copy has no source to journal against. Preserve the original
+    // recovery file until the user explicitly discards it in that case.
+    if protected {
+        let _ = std::fs::remove_file(&journal_file);
+    }
     Ok(meta)
+}
+
+fn register_recovered(dir: &Path, state: &mut AppState, mut doc: Document) -> bool {
+    // The opt-in can change while a long replay runs outside the registry.
+    // Check under the registry lock so an opt-out either sees this document
+    // in its snapshot, or prevents it from registering a live writer.
+    if doc.has_journal() && !settings::load_settings(dir).recovery_enabled {
+        if let Some(writer) = doc.take_journal() {
+            writer.delete();
+        }
+    }
+    let protected = doc.has_journal();
+    state.insert(doc);
+    protected
+}
+
+async fn recover_baseline(
+    id: u64,
+    header: &journal::JournalHeader,
+    open_copy: bool,
+) -> AppResult<Document> {
+    let source = PathBuf::from(&header.path);
+    let (parsed, fingerprint) = parse_source_file(
+        source.clone(),
+        Some(util::checked_delimiter(&header.delimiter)?),
+        Some(encoding::from_name(&header.encoding)),
+        header.dialect.clone(),
+    )
+    .await?;
+    let mut doc = Document::from_parsed(
+        id,
+        (!open_copy).then_some(source),
+        parsed,
+        header.has_header_row,
+    );
+    doc.restore_journal_columns(header)?;
+    if !open_copy {
+        if header.fingerprint != fingerprint {
+            return Err(AppError::invalid("the source file changed during recovery"));
+        }
+        doc.set_fingerprint(fingerprint);
+        doc.set_dialect(header.dialect.clone());
+    }
+    Ok(doc)
 }
 
 /// Discard one recovery session (deletes its journal).
@@ -1738,8 +1891,18 @@ pub fn discard_recovery_session(journal_path: String, app: tauri::AppHandle) -> 
 
 /// "Delete all recovery data": wipe every journal.
 #[tauri::command]
-pub fn delete_all_recovery(app: tauri::AppHandle) -> AppResult<usize> {
-    Ok(journal::delete_all(&recovery_dir(&app)?))
+pub fn delete_all_recovery(app: tauri::AppHandle, state: Db<'_>) -> AppResult<usize> {
+    let dir = recovery_dir(&app)?;
+    let docs = lock(&state)?.documents();
+    clear_recovery_files(&dir, &docs)
+}
+
+fn clear_recovery_files(dir: &Path, docs: &[SharedDocument]) -> AppResult<usize> {
+    // A writer must never keep appending to an unlinked or deleted file.
+    for handle in docs {
+        drop(handle.write().map_err(poisoned)?.take_journal());
+    }
+    Ok(journal::delete_all(dir))
 }
 
 // ----- change inspector / selective revert (F15) ---------------------------------
@@ -1850,10 +2013,14 @@ fn append_pii_audit(app: &tauri::AppHandle, line: &str) {
     }
 }
 
-/// The last completed PII report + the spec that produced it.
+/// Only serve the scan while its data and dictionary are both current.
 #[tauri::command]
-pub fn get_pii_report(doc_id: u64, pii_cache: State<'_, PiiCache>) -> Option<CachedPii> {
-    pii_cache.get(doc_id)
+pub fn get_pii_report(
+    doc_id: u64,
+    state: Db<'_>,
+    pii_cache: State<'_, PiiCache>,
+) -> AppResult<Option<CachedPii>> {
+    read_doc(&state, doc_id, |doc| Ok(pii_cache.get(doc)))
 }
 
 /// Run a PII scan as a cancellable job (F28). Read-only; report samples
@@ -2378,8 +2545,8 @@ pub fn apply_annotation_filter(
 }
 
 /// Preview copying a tag into a column (how many rows are affected, what is
-/// skipped as ambiguous / orphaned, a bounded sample). Read-only; carries the
-/// document revision the apply is guarded by.
+/// skipped as ambiguous / orphaned, a bounded sample). The result carries
+/// both revisions checked on apply.
 #[tauri::command]
 pub fn preview_tag_to_column(
     doc_id: u64,
@@ -2394,14 +2561,15 @@ pub fn preview_tag_to_column(
 
 /// Copy a tag into a real column as ONE undoable document operation: a fresh
 /// column (filled for tagged rows, blank elsewhere) or writes into an existing
-/// column (only the tagged rows). Guarded by the document revision. The notes
-/// themselves are untouched — this materialises a copy, on request.
+/// column (only the tagged rows). Guarded by both document and annotation
+/// revisions. The notes themselves are untouched.
 #[tauri::command]
 pub fn apply_tag_to_column(
     doc_id: u64,
     tag: String,
     target: TagToColumnTarget,
     expected_revision: u64,
+    expected_annotations_revision: u64,
     state: Db<'_>,
     annotations: State<'_, AnnotationRegistry>,
 ) -> AppResult<DocumentMeta> {
@@ -2413,7 +2581,7 @@ pub fn apply_tag_to_column(
     let writes = {
         let source = DocumentSource::new(&doc);
         annotations.try_with(doc_id, |store| {
-            store.tag_to_column_writes(&source, &tag, None)
+            store.tag_to_column_writes(&source, &tag, expected_annotations_revision, None)
         })?
     };
     match target {
@@ -2570,8 +2738,12 @@ pub async fn start_recipe_batch(
 
 /// The report of a finished batch, by its job id.
 #[tauri::command]
-pub fn get_batch_report(job_id: u64, recipe_cache: State<'_, RecipeCache>) -> Option<BatchReport> {
-    recipe_cache.get(job_id)
+pub fn get_batch_report(
+    job_id: u64,
+    consume: Option<bool>,
+    recipe_cache: State<'_, RecipeCache>,
+) -> Option<BatchReport> {
+    recipe_cache.get(job_id, consume)
 }
 
 // ----- pivot / unpivot / transpose (F23) ---------------------------------------
@@ -3365,13 +3537,46 @@ fn settings_dir(app: &tauri::AppHandle) -> AppResult<std::path::PathBuf> {
 /// file is preserved as a backup and defaults returned).
 #[tauri::command]
 pub fn get_settings(app: tauri::AppHandle) -> AppResult<AppSettings> {
-    Ok(settings::load_settings(&settings_dir(&app)?))
+    Ok(settings::load_preferences(&settings_dir(&app)?))
 }
 
 /// Persist profiles + preferences atomically.
 #[tauri::command]
-pub fn set_settings(settings: AppSettings, app: tauri::AppHandle) -> AppResult<()> {
-    settings::save_settings(&settings_dir(&app)?, &settings)
+pub fn set_settings(settings: AppSettings, app: tauri::AppHandle, state: Db<'_>) -> AppResult<()> {
+    apply_settings(&settings_dir(&app)?, settings, state.inner())
+}
+
+fn apply_settings(dir: &Path, settings: AppSettings, state: &Mutex<AppState>) -> AppResult<()> {
+    let enabled = settings.recovery_enabled;
+    if !settings::save_preferences(dir, settings)? {
+        return Ok(());
+    }
+    let recovery = dir.join("recovery");
+    let docs = state.lock().map_err(poisoned)?.documents();
+    for handle in docs {
+        let mut doc = handle.write().map_err(poisoned)?;
+        if !enabled {
+            if let Some(mut writer) = doc.take_journal() {
+                writer.pause();
+                doc.attach_journal(writer);
+            }
+        } else if !doc.is_dirty()
+            && doc.ensure_editable().is_ok()
+            && doc.fingerprint().is_some()
+            && doc
+                .path
+                .as_deref()
+                .is_some_and(|p| util::stat_fingerprint(p) == doc.fingerprint())
+        {
+            // Edits made while disabled cannot be reconstructed from disk.
+            // Dirty tabs wait for start_save to establish a new baseline.
+            doc.reset_journal_baseline();
+            if !doc.has_journal() {
+                create_journal(&recovery, &mut doc);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check a document against a profile's column and data rules. Read-only.
@@ -3863,14 +4068,19 @@ pub async fn start_column_profile(
 // ----- windowed reads ----------------------------------------------------
 
 #[tauri::command]
-pub fn get_rows(doc_id: u64, start: usize, count: usize, state: Db<'_>) -> AppResult<RowsResponse> {
-    read_doc(&state, doc_id, |doc| doc.get_rows(start, count))
+pub async fn get_rows(
+    doc_id: u64,
+    start: usize,
+    count: usize,
+    state: Db<'_>,
+) -> AppResult<RowsResponse> {
+    scan_doc(&state, doc_id, None, move |doc| doc.get_rows(start, count)).await
 }
 
 /// Absolute source record numbers for a DISPLAY-row window (F40). Under a sort
 /// or filter the display row is not the record, so the front end needs this map
-/// to place per-row annotation indicators on the correct rows. `None` for a
-/// display index past the current view's end.
+/// to place per-row annotation indicators on the correct rows. Like get_rows,
+/// the returned window ends at the last visible row.
 #[tauri::command]
 pub fn display_records(
     doc_id: u64,
@@ -3879,7 +4089,7 @@ pub fn display_records(
     state: Db<'_>,
 ) -> AppResult<Vec<Option<u64>>> {
     read_doc(&state, doc_id, |doc| {
-        Ok((start..start.saturating_add(count))
+        Ok((start..start.saturating_add(count).min(doc.visible_len()))
             .map(|display| doc.display_to_abs(display).map(|abs| abs as u64))
             .collect())
     })
@@ -3910,14 +4120,74 @@ pub fn get_cell(doc_id: u64, row: usize, col: usize, state: Db<'_>) -> AppResult
     })
 }
 
-#[tauri::command]
-pub fn selection_stats(doc_id: u64, rect: CellRect, state: Db<'_>) -> AppResult<SelectionStats> {
-    read_doc(&state, doc_id, |doc| doc.selection_stats(rect))
+// These reads can cover millions of cells. Do the scan and any indexed file
+// I/O off the UI thread, without holding the global document registry lock.
+async fn scan_doc<T: Send + 'static>(
+    state: &Db<'_>,
+    doc_id: u64,
+    expected_revision: Option<u64>,
+    scan: impl FnOnce(&Document) -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    let handle = doc_handle(state, doc_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let doc = handle.read().map_err(poisoned)?;
+        if let Some(revision) = expected_revision {
+            doc.check_revision(revision)?;
+        }
+        scan(&doc)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("background task failed: {e}")))?
 }
 
 #[tauri::command]
-pub fn column_summaries(doc_id: u64, state: Db<'_>) -> AppResult<Vec<ColumnSummary>> {
-    read_doc(&state, doc_id, |doc| doc.column_summaries())
+pub async fn selection_stats(
+    doc_id: u64,
+    rect: CellRect,
+    columns: Option<Vec<usize>>,
+    expected_revision: Option<u64>,
+    state: Db<'_>,
+) -> AppResult<SelectionStats> {
+    scan_doc(
+        &state,
+        doc_id,
+        expected_revision,
+        move |doc| match columns {
+            Some(cols) => doc.selection_stats_projected(rect, &cols),
+            None => doc.selection_stats(rect),
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn column_kinds(
+    doc_id: u64,
+    expected_revision: u64,
+    state: Db<'_>,
+) -> AppResult<Vec<ColumnKind>> {
+    scan_doc(
+        &state,
+        doc_id,
+        Some(expected_revision),
+        Document::column_kinds,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn column_summaries(
+    doc_id: u64,
+    expected_revision: Option<u64>,
+    state: Db<'_>,
+) -> AppResult<Vec<ColumnSummary>> {
+    scan_doc(
+        &state,
+        doc_id,
+        expected_revision,
+        Document::column_summaries,
+    )
+    .await
 }
 
 // ----- cell editing ------------------------------------------------------
@@ -3946,9 +4216,13 @@ pub fn set_cell(
 pub fn set_cells(
     doc_id: u64,
     changes: Vec<(usize, usize, String)>,
+    expected_revision: Option<u64>,
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
+        if let Some(revision) = expected_revision {
+            doc.check_revision(revision)?;
+        }
         let mut translated = Vec::with_capacity(changes.len());
         for (row, col, value) in changes {
             translated.push((abs_row(doc, row)?, col, value));
@@ -3956,6 +4230,26 @@ pub fn set_cells(
         schema_ops::apply_validated_cells(doc, translated)?;
         Ok(doc.meta())
     })
+}
+
+/// Keep the pattern read and its writes on the same view under one lock.
+#[tauri::command]
+pub async fn fill_pattern(
+    doc_id: u64,
+    source: CellRect,
+    destination: CellRect,
+    columns: Vec<usize>,
+    expected_revision: u64,
+    state: Db<'_>,
+) -> AppResult<DocumentMeta> {
+    let handle = doc_handle(&state, doc_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut doc = handle.write().map_err(poisoned)?;
+        doc.fill_pattern(source, destination, &columns, expected_revision)?;
+        Ok(doc.meta())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("background task failed: {e}")))?
 }
 
 // ----- record form (F41) -------------------------------------------------
@@ -4092,10 +4386,9 @@ pub async fn preview_paste_special(
     let handle = doc_handle(&state, doc_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let doc = handle.read().map_err(poisoned)?;
-        let abs = abs_insert_row(&doc, anchor_row)?;
         let block = paste::parse_clipboard(&text)?;
-        let block = paste::transform_block(block, &options, selection_rows, selection_cols);
-        Ok(paste::preview(&doc, &block, &options, abs, anchor_col))
+        let block = paste::transform_block(block, &options, selection_rows, selection_cols)?;
+        paste::preview(&doc, &block, &options, anchor_row, anchor_col)
     })
     .await
     .map_err(|e| AppError::Other(format!("background task failed: {e}")))?
@@ -4119,19 +4412,9 @@ pub fn apply_paste_special(
     write_doc(&state, doc_id, |doc| {
         doc.ensure_editable()?;
         doc.check_revision(expected_revision)?;
-        let abs = abs_insert_row(doc, anchor_row)?;
         let block = paste::parse_clipboard(&text)?;
-        let block = paste::transform_block(block, &options, selection_rows, selection_cols);
-        // Pasting can grow/reshape the grid, so it drops any active filter.
-        doc.clear_row_view();
-        doc.paste_special(
-            abs,
-            anchor_col,
-            block,
-            options.mode,
-            options.skip_blanks,
-            options.first_row_headers,
-        )?;
+        let block = paste::transform_block(block, &options, selection_rows, selection_cols)?;
+        doc.paste(anchor_row, anchor_col, block, &options)?;
         Ok(doc.meta())
     })
 }
@@ -4141,15 +4424,20 @@ pub fn paste(
     doc_id: u64,
     anchor_row: usize,
     anchor_col: usize,
-    block: Vec<Vec<String>>,
+    block: paste::PasteBlock,
+    columns: Option<Vec<usize>>,
+    expected_revision: Option<u64>,
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        // Pasting can grow/reshape the grid, so it drops any active filter and
-        // operates on the absolute anchor position.
-        let abs = abs_insert_row(doc, anchor_row)?;
-        doc.clear_row_view();
-        doc.paste(abs, anchor_col, block)?;
+        if let Some(revision) = expected_revision {
+            doc.check_revision(revision)?;
+        }
+        let options = PasteOptions {
+            columns,
+            ..Default::default()
+        };
+        doc.paste(anchor_row, anchor_col, block.into_cells()?, &options)?;
         Ok(doc.meta())
     })
 }
@@ -4160,7 +4448,6 @@ pub fn paste(
 pub fn insert_rows(doc_id: u64, at: usize, count: usize, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
         let abs = abs_insert_row(doc, at)?;
-        doc.clear_row_view();
         doc.insert_rows(abs, count)?;
         Ok(doc.meta())
     })
@@ -4173,7 +4460,6 @@ pub fn delete_rows(doc_id: u64, indices: Vec<usize>, state: Db<'_>) -> AppResult
         for d in indices {
             abs.push(abs_row(doc, d)?);
         }
-        doc.clear_row_view();
         doc.delete_rows(abs)?;
         Ok(doc.meta())
     })
@@ -4184,7 +4470,6 @@ pub fn move_row(doc_id: u64, from: usize, to: usize, state: Db<'_>) -> AppResult
     write_doc(&state, doc_id, |doc| {
         let from_abs = abs_row(doc, from)?;
         let to_abs = abs_row(doc, to)?;
-        doc.clear_row_view();
         doc.move_row(from_abs, to_abs)?;
         Ok(doc.meta())
     })
@@ -4200,8 +4485,6 @@ pub fn insert_column(
     state: Db<'_>,
 ) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        // Column structure shifts the indices a filter references, so drop it.
-        doc.clear_row_view();
         doc.insert_column(at, name)?;
         Ok(doc.meta())
     })
@@ -4210,7 +4493,6 @@ pub fn insert_column(
 #[tauri::command]
 pub fn delete_columns(doc_id: u64, indices: Vec<usize>, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        doc.clear_row_view();
         doc.delete_columns(indices)?;
         Ok(doc.meta())
     })
@@ -4232,7 +4514,6 @@ pub fn rename_column(
 #[tauri::command]
 pub fn move_column(doc_id: u64, from: usize, to: usize, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        doc.clear_row_view();
         doc.move_column(from, to)?;
         Ok(doc.meta())
     })
@@ -4243,8 +4524,6 @@ pub fn move_column(doc_id: u64, from: usize, to: usize, state: Db<'_>) -> AppRes
 #[tauri::command]
 pub fn sort(doc_id: u64, keys: Vec<SortKey>, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        // Sorting reorders all rows, invalidating a filter view; drop it.
-        doc.clear_row_view();
         doc.sort(&keys)?;
         Ok(doc.meta())
     })
@@ -4253,17 +4532,25 @@ pub fn sort(doc_id: u64, keys: Vec<SortKey>, state: Db<'_>) -> AppResult<Documen
 #[tauri::command]
 pub fn set_header_mode(doc_id: u64, has_header: bool, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        // Re-interpreting the header row shifts all row indices; drop any filter.
-        doc.ensure_editable()?;
-        doc.clear_row_view();
         doc.set_header_mode(has_header)?;
         Ok(doc.meta())
     })
 }
 
 #[tauri::command]
-pub fn find(doc_id: u64, options: FindOptions, state: Db<'_>) -> AppResult<Vec<FindMatch>> {
-    read_doc(&state, doc_id, |doc| find_mod::find(doc, &options))
+pub async fn find(
+    doc_id: u64,
+    mut options: FindOptions,
+    compact: Option<bool>,
+    state: Db<'_>,
+) -> AppResult<find_mod::FindResults> {
+    scan_doc(
+        &state,
+        doc_id,
+        options.expected_revision.take(),
+        move |doc| find_mod::find_results(doc, &options, compact.unwrap_or(false)),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -4274,9 +4561,7 @@ pub fn replace_all(
     state: Db<'_>,
 ) -> AppResult<ReplaceResult> {
     write_doc(&state, doc_id, |doc| {
-        let changes = find_mod::replace_all(doc, &options, &replacement)?;
-        let replaced = changes.len();
-        doc.set_cells(changes)?;
+        let replaced = find_mod::apply_replacement(doc, &options, &replacement)?;
         Ok(ReplaceResult {
             replaced,
             meta: doc.meta(),
@@ -4341,9 +4626,6 @@ pub fn reset_row_view(doc_id: u64, state: Db<'_>) -> AppResult<DocumentMeta> {
 #[tauri::command]
 pub fn undo(doc_id: u64, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        // Undo/redo may reinstate rows the filter view doesn't account for, so the
-        // view is dropped to keep coordinates consistent.
-        doc.clear_row_view();
         doc.undo()?;
         Ok(doc.meta())
     })
@@ -4352,7 +4634,6 @@ pub fn undo(doc_id: u64, state: Db<'_>) -> AppResult<DocumentMeta> {
 #[tauri::command]
 pub fn redo(doc_id: u64, state: Db<'_>) -> AppResult<DocumentMeta> {
     write_doc(&state, doc_id, |doc| {
-        doc.clear_row_view();
         doc.redo()?;
         Ok(doc.meta())
     })
@@ -4760,64 +5041,112 @@ pub async fn start_save(
     jobs: State<'_, JobRegistry>,
 ) -> AppResult<u64> {
     let handle = doc_handle(&state, doc_id)?;
-    // Fail fast (before spawning a job) when the caller's snapshot is stale.
-    {
+    let baseline = {
         let doc = handle.read().map_err(poisoned)?;
-        // Saving an indexed document in place is meaningless (its content IS
-        // the file) and Save As would desync the index from `doc.path`; use
-        // Export, or convert to editable first.
         doc.ensure_editable()?;
         doc.check_revision(expected_revision)?;
-    }
-
+        (doc.path.clone(), doc.fingerprint())
+    };
     let ctx = jobs.begin_for_app(&app, "save", Some(doc_id));
     let job_id = ctx.id;
     tauri::async_runtime::spawn(async move {
         let _ = crate::job::run_blocking(ctx, move |ctx| {
-            let dest = PathBuf::from(&path);
-            {
+            use tauri::Manager;
+            // Keep the document readable while streaming. Publication, moving
+            // the save point, and journal compaction share one write lock.
+            let writer = {
                 let doc = handle.read().map_err(poisoned)?;
                 doc.check_revision(expected_revision)?;
-                ctx.set_total(doc.n_rows() as u64);
-                save_mod::atomic_write(&dest, options.backup, |file| {
-                    if archive::is_gzip_path(&dest) {
-                        // F17: a *.gz destination streams through gzip inside
-                        // the same atomic pipeline.
-                        let mut encoder =
-                            flate2::write::GzEncoder::new(file, flate2::Compression::default());
-                        let bytes =
-                            export::write_document(&doc, &options, &mut encoder, Some(ctx))?;
-                        encoder.finish()?;
-                        Ok(bytes)
-                    } else {
-                        export::write_document(&doc, &options, file, Some(ctx))
-                    }
-                })?;
-                // Read lock is dropped here, before taking the write lock.
-            }
-
-            let fingerprint = util::stat_fingerprint(&dest);
+                stage_document_save(&doc, Path::new(&path), &options, ctx)?
+            };
             let mut doc = handle.write().map_err(poisoned)?;
-            if doc.check_revision(expected_revision).is_ok() {
-                // Nothing changed while streaming: the file matches the
-                // document, so record the save point and new baseline.
-                doc.mark_saved(Some(dest));
-                doc.set_fingerprint(fingerprint);
-                // The crash-recovery journal restarts against the saved
-                // baseline (F16) — its compaction step.
-                doc.reset_journal_baseline();
-            } else if doc.path.as_deref() == Some(dest.as_path()) {
-                // An edit raced the save: the file holds the pre-edit
-                // snapshot, so the document stays dirty — but the file on
-                // disk is still ours, so refresh the external-change
-                // baseline.
-                doc.set_fingerprint(fingerprint);
-            }
+            // A tab closed while a save was waiting must not publish later.
+            app.state::<Mutex<AppState>>()
+                .lock()
+                .map_err(poisoned)?
+                .doc(doc_id)?;
+            finish_document_save(&mut doc, writer, &options, expected_revision, baseline, ctx)?;
+            attach_journal_if_enabled(&app, &mut doc);
             Ok(())
         })
         .await;
     });
     Ok(job_id)
+}
+
+fn stage_document_save(
+    doc: &Document,
+    dest: &Path,
+    options: &ExportOptions,
+    ctx: &crate::job::JobCtx,
+) -> AppResult<save_mod::AtomicWriter> {
+    doc.ensure_editable()?;
+    ctx.check()?;
+    if archive::is_zip_path(dest)
+        || doc
+            .archive_path()
+            .is_some_and(|origin| util::same_path(origin, dest))
+    {
+        return Err(AppError::invalid(
+            "save to a separate delimited file, not the original archive",
+        ));
+    }
+    if (doc.has_header_row() && !options.include_headers)
+        || !matches!(
+            options.quote_style.as_str(),
+            "minimal" | "necessary" | "always"
+        )
+    {
+        return Err(AppError::invalid(
+            "use Export to omit headers or turn off quoting",
+        ));
+    }
+    let mut writer = save_mod::AtomicWriter::create(dest, options.backup)?;
+    if doc
+        .path
+        .as_deref()
+        .is_some_and(|source| util::same_path(source, dest))
+        && doc.fingerprint().is_some()
+        && util::stat_fingerprint(dest) != doc.fingerprint()
+    {
+        return Err(AppError::invalid(
+            "the source changed outside CEESVEE. Use Save As to save your edits to a different file.",
+        ));
+    }
+    ctx.set_total(doc.n_rows() as u64);
+    if archive::is_gzip_path(dest) {
+        let mut encoder =
+            flate2::write::GzEncoder::new(writer.file_mut(), flate2::Compression::default());
+        export::write_document(doc, options, &mut encoder, Some(ctx))?;
+        encoder.finish()?;
+    } else {
+        export::write_document(doc, options, writer.file_mut(), Some(ctx))?;
+    }
+    Ok(writer)
+}
+
+fn finish_document_save(
+    doc: &mut Document,
+    writer: save_mod::AtomicWriter,
+    options: &ExportOptions,
+    expected_revision: u64,
+    baseline: (Option<PathBuf>, Option<FileFingerprint>),
+    ctx: &crate::job::JobCtx,
+) -> AppResult<()> {
+    doc.ensure_editable()?;
+    doc.check_revision(expected_revision)?;
+    if doc.path != baseline.0 || doc.fingerprint() != baseline.1 {
+        return Err(AppError::invalid(
+            "another save completed first. Check the file name and try again.",
+        ));
+    }
+    ctx.check()?;
+    let dest = writer.destination().to_path_buf();
+    writer.commit_checked(|| ctx.check())?;
+    doc.set_fingerprint(util::stat_fingerprint(&dest));
+    doc.mark_saved_as(dest, options);
+    doc.reset_journal_baseline();
+    Ok(())
 }
 
 /// Start a scoped, optionally split, atomic streaming export (F04). Writes
@@ -4891,10 +5220,7 @@ pub async fn json_import_preview(
     tauri::async_runtime::spawn(async move {
         let _ = crate::job::run_blocking(ctx, move |ctx| {
             let scan = crate::json_import::scan(Path::new(&path), &options, Some(ctx))?;
-            if let Ok(mut map) = sink.lock() {
-                map.insert(job_id, scan.preview);
-            }
-            Ok(())
+            ctx.store_preview(&sink, scan.preview)
         })
         .await;
     });
@@ -4905,9 +5231,10 @@ pub async fn json_import_preview(
 #[tauri::command]
 pub fn get_json_import_preview(
     job_id: u64,
+    consume: Option<bool>,
     json_previews: State<'_, JsonImportPreviewCache>,
 ) -> Option<JsonImportPreview> {
-    json_previews.get(job_id)
+    json_previews.get(job_id, consume)
 }
 
 /// Run a JSON / JSON Lines import as a cancellable job (kind "derive"): the
@@ -5193,9 +5520,10 @@ pub async fn columnar_export(
 #[tauri::command]
 pub fn get_columnar_export_report(
     job_id: u64,
+    consume: Option<bool>,
     reports: State<'_, ColumnarExportReportCache>,
 ) -> Option<ColumnarExportReport> {
-    reports.get(job_id)
+    reports.get(job_id, consume)
 }
 
 // ----- Excel .xlsx interoperability (F34) --------------------------------------
@@ -5217,10 +5545,7 @@ pub async fn excel_inspect(
     tauri::async_runtime::spawn(async move {
         let _ = crate::job::run_blocking(ctx, move |ctx| {
             let info = excel::inspect(Path::new(&path), Some(ctx))?;
-            if let Ok(mut map) = sink.lock() {
-                map.insert(job_id, info);
-            }
-            Ok(())
+            ctx.store_preview(&sink, info)
         })
         .await;
     });
@@ -5231,9 +5556,10 @@ pub async fn excel_inspect(
 #[tauri::command]
 pub fn get_excel_inspect(
     job_id: u64,
+    consume: Option<bool>,
     excel_inspects: State<'_, ExcelInspectCache>,
 ) -> Option<WorkbookInfo> {
-    excel_inspects.get(job_id)
+    excel_inspects.get(job_id, consume)
 }
 
 /// Start an import preview of the chosen source/options as a cancellable job
@@ -5255,10 +5581,7 @@ pub async fn excel_import_preview(
     tauri::async_runtime::spawn(async move {
         let _ = crate::job::run_blocking(ctx, move |ctx| {
             let preview = excel::preview(Path::new(&path), &options, Some(ctx))?;
-            if let Ok(mut map) = sink.lock() {
-                map.insert(job_id, preview);
-            }
-            Ok(())
+            ctx.store_preview(&sink, preview)
         })
         .await;
     });
@@ -5269,9 +5592,10 @@ pub async fn excel_import_preview(
 #[tauri::command]
 pub fn get_excel_import_preview(
     job_id: u64,
+    consume: Option<bool>,
     excel_previews: State<'_, ExcelPreviewCache>,
 ) -> Option<ExcelImportPreview> {
-    excel_previews.get(job_id)
+    excel_previews.get(job_id, consume)
 }
 
 /// Run an Excel import as a cancellable job (kind "derive"): the selected sheet
@@ -5383,4 +5707,514 @@ pub async fn excel_export(
         .await;
     });
     Ok(job_id)
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::*;
+    use crate::schema::LogicalType;
+
+    fn dialect() -> CsvDialectOptions {
+        serde_json::from_value(serde_json::json!({
+            "delimiter":";", "quoteCharacter":"\"", "commentPrefix":"#",
+            "skipLeadingRecords":1, "headerRowIndex":0, "encoding":"UTF-8"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reindex_keeps_explicit_encoding_delimiter_and_header_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.csv");
+        std::fs::write(&path, b"city~label\nParis~caf\xc3\xa9\n").unwrap();
+        let original = index::IndexSettings {
+            delimiter: Some(b'~'),
+            encoding: Some(encoding_rs::WINDOWS_1252),
+            has_header_row: Some(false),
+            ..Default::default()
+        };
+        let build = |settings: &index::IndexSettings| {
+            let index = index::build_index(&path, dir.path(), settings, &mut |_| Ok(())).unwrap();
+            Document::from_index(1, Some(path.clone()), index)
+        };
+        let doc = build(&original);
+        let reloaded = build(&reindex_settings(&doc));
+        assert_eq!(reloaded.n_cols(), 2);
+        assert_eq!(reloaded.encoding_name(), doc.encoding_name());
+        assert_eq!(reloaded.has_header_row(), doc.has_header_row());
+        assert_eq!(
+            reloaded.fetch_rows(&[0, 1]).unwrap(),
+            doc.fetch_rows(&[0, 1]).unwrap()
+        );
+    }
+
+    #[test]
+    fn dialect_replacement_preserves_metadata_and_discards_only_the_old_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.csv");
+        let mut doc = Document::from_parsed(
+            1,
+            Some(path.clone()),
+            parse(b"id,name\n01,Ada\n", &ParseSettings::default()).unwrap(),
+            true,
+        );
+        let schema = ColumnSchema::new("c0", "id", LogicalType::Text);
+        let mut field = DictionaryField::empty("c0");
+        field.description = Some("Customer id".into());
+        doc.set_column_schema(schema.clone());
+        doc.set_dictionary_field(field.clone());
+        let old = dir.path().join("old.journal");
+        doc.attach_journal(
+            journal::JournalWriter::create(old.clone(), &doc.journal_header()).unwrap(),
+        );
+        let before = doc.revision();
+        let create = || {
+            let d = dialect();
+            let parsed = dialect::parse_with_dialect(b"skip\nid;name\n01;Ada\n", &d).unwrap();
+            let (file, header) = dialect::into_parsed_file(parsed, &d);
+            Document::from_parsed(1, Some(path.clone()), file, header)
+        };
+        assert!(replace_document(&mut doc, create(), before + 1, None).is_err());
+        assert!(old.exists());
+        let mut wrong_path = create();
+        wrong_path.path = Some(dir.path().join("other.csv"));
+        assert!(replace_document(&mut doc, wrong_path, before, None).is_err());
+        assert!(old.exists());
+        replace_document(&mut doc, create(), before, None).unwrap();
+        assert_eq!(doc.column_schema_at(0), Some(&schema));
+        assert_eq!(doc.dictionary().field("c0"), Some(&field));
+        assert_eq!(doc.revision(), before + 1);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn repeated_recovery_uses_the_original_dialect_until_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.csv");
+        let bytes = b"report\nid;name\n# note\n01;Ada\n02;Bob\n";
+        std::fs::write(&path, bytes).unwrap();
+        let d = dialect();
+        let parsed = dialect::parse_with_dialect(bytes, &d).unwrap();
+        let (file, header) = dialect::into_parsed_file(parsed, &d);
+        let mut doc = Document::from_parsed(1, Some(path.clone()), file, header);
+        doc.set_fingerprint(util::stat_fingerprint(&path));
+        doc.set_dialect(Some(d.clone()));
+        let mut journal = dir.path().join("0.journal");
+        doc.attach_journal(
+            journal::JournalWriter::create(journal.clone(), &doc.journal_header()).unwrap(),
+        );
+        for n in 1..=2 {
+            doc.set_cell(n - 1, 1, format!("edited {n}")).unwrap();
+            drop(doc.take_journal());
+            let (header, records) = journal::read_journal(&journal).unwrap();
+            assert_eq!(records.len(), n);
+            doc = tauri::async_runtime::block_on(recover_baseline(1, &header, false)).unwrap();
+            assert_eq!(doc.headers(), ["id", "name"]);
+            assert_eq!(doc.dialect(), Some(&d));
+            journal = dir.path().join(format!("{n}.journal"));
+            doc.attach_journal(
+                journal::JournalWriter::create(journal.clone(), &doc.journal_header()).unwrap(),
+            );
+            doc.replay_journal_records(&records).unwrap();
+            assert_eq!(doc.rows()[0], ["01", "edited 1"]);
+            assert_eq!(doc.rows()[1][1], if n == 1 { "Bob" } else { "edited 2" });
+        }
+        doc.mark_saved(Some(path));
+        doc.reset_journal_baseline();
+        drop(doc.take_journal());
+        let (header, records) = journal::read_journal(&journal).unwrap();
+        assert!(header.dialect.is_none());
+        assert!(records.is_empty());
+    }
+
+    #[test]
+    fn recovery_actions_are_limited_to_inactive_journals_and_wipe_detaches_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = Document::new_empty(1, 2, 1);
+        let live = dir.path().join("live.journal");
+        doc.attach_journal(
+            journal::JournalWriter::create(live.clone(), &doc.journal_header()).unwrap(),
+        );
+        let idle = dir.path().join("idle.journal");
+        drop(journal::JournalWriter::create(idle.clone(), &doc.journal_header()).unwrap());
+        let other = dir.path().join("other.csv");
+        std::fs::write(&other, b"untouched").unwrap();
+        assert!(checked_recovery_file(dir.path(), &other).is_err());
+        assert!(checked_recovery_file(dir.path(), &live).is_err());
+        assert!(checked_recovery_file(dir.path(), &idle).is_ok());
+        let mut state = AppState::default();
+        state.insert(doc);
+        assert_eq!(
+            clear_recovery_files(dir.path(), &state.documents()).unwrap(),
+            2
+        );
+        assert!(!state.doc(1).unwrap().read().unwrap().has_journal());
+        assert!(other.exists());
+        assert!(!live.exists());
+    }
+
+    fn recovery_document(dir: &Path, id: u64) -> Document {
+        let source = dir.join(format!("source-{id}.csv"));
+        std::fs::write(&source, b"\"\"\n").unwrap();
+        let mut doc = Document::new_empty(id, 1, 1);
+        doc.set_fingerprint(util::stat_fingerprint(&source));
+        doc.mark_saved(Some(source));
+        doc
+    }
+
+    fn recovery_enabled() -> AppSettings {
+        AppSettings {
+            recovery_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn recovery_opt_out_stops_live_writes_and_preserves_prior_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        settings::save_preferences(dir.path(), recovery_enabled()).unwrap();
+        let mut doc = recovery_document(dir.path(), 1);
+        let live = dir.path().join("recovery/live.journal");
+        let idle = dir.path().join("recovery/idle.journal");
+        doc.attach_journal(
+            journal::JournalWriter::create(live.clone(), &doc.journal_header()).unwrap(),
+        );
+        doc.set_cell(0, 0, "before".into()).unwrap();
+        let before = std::fs::read(&live).unwrap();
+        std::fs::write(&idle, &before).unwrap();
+        let mut state = AppState::default();
+        state.insert(doc);
+        let handle = state.doc(1).unwrap();
+        let state = Mutex::new(state);
+        apply_settings(dir.path(), AppSettings::default(), &state).unwrap();
+        {
+            let mut doc = handle.write().unwrap();
+            doc.set_cell(0, 0, "private".into()).unwrap();
+            doc.undo().unwrap();
+            doc.redo().unwrap();
+        }
+        assert_eq!(std::fs::read(&live).unwrap(), before);
+        apply_settings(dir.path(), recovery_enabled(), &state).unwrap();
+        let mut doc = handle.write().unwrap();
+        doc.set_cell(0, 0, "still dirty".into()).unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), before);
+        assert_eq!(std::fs::read(idle).unwrap(), before);
+        doc.take_journal().unwrap().delete();
+        assert!(!live.exists(), "close still cleans up its journal");
+    }
+
+    #[test]
+    fn enabling_recovery_attaches_only_to_safe_open_baselines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::default();
+        for id in 1..=4 {
+            let mut doc = recovery_document(dir.path(), id);
+            if id == 2 {
+                doc.set_cell(0, 0, "private".into()).unwrap();
+            } else if id == 3 {
+                doc.set_follow(true);
+            } else if id == 4 {
+                std::fs::write(doc.path.as_ref().unwrap(), b"changed elsewhere\n").unwrap();
+            }
+            state.insert(doc);
+        }
+        state.insert(Document::new_empty(5, 1, 1));
+        let state = Mutex::new(state);
+        apply_settings(dir.path(), recovery_enabled(), &state).unwrap();
+        for id in 1..=5 {
+            let handle = state.lock().unwrap().doc(id).unwrap();
+            assert_eq!(handle.read().unwrap().has_journal(), id == 1);
+        }
+        apply_settings(dir.path(), AppSettings::default(), &state).unwrap();
+        apply_settings(dir.path(), recovery_enabled(), &state).unwrap();
+        let handle = state.lock().unwrap().doc(1).unwrap();
+        let mut doc = handle.write().unwrap();
+        doc.set_cell(0, 0, "after".into()).unwrap();
+        drop(doc.take_journal());
+        let sessions = journal::scan_recoverable(&dir.path().join("recovery"));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].operation_count, 1);
+    }
+
+    #[test]
+    fn recovery_opt_out_during_replay_cannot_publish_a_live_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = recovery_document(dir.path(), 1);
+        let replay = dir.path().join("recovery/replay.journal");
+        doc.attach_journal(
+            journal::JournalWriter::create(replay.clone(), &doc.journal_header()).unwrap(),
+        );
+        doc.set_cell(0, 0, "prior edit".into()).unwrap();
+        let mut state = AppState::default();
+        assert!(!register_recovered(dir.path(), &mut state, doc));
+        assert!(!replay.exists());
+        assert!(!state.doc(1).unwrap().read().unwrap().has_journal());
+    }
+
+    #[test]
+    fn recovery_opt_out_excludes_private_save_as_until_a_new_opt_in() {
+        for reenable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = AppState::default();
+            state.insert(recovery_document(dir.path(), 1));
+            let handle = state.doc(1).unwrap();
+            let state = Mutex::new(state);
+            apply_settings(dir.path(), recovery_enabled(), &state).unwrap();
+            apply_settings(dir.path(), AppSettings::default(), &state).unwrap();
+            handle
+                .write()
+                .unwrap()
+                .set_cell(0, 0, "private".into())
+                .unwrap();
+            if reenable {
+                apply_settings(dir.path(), recovery_enabled(), &state).unwrap();
+            }
+            let mut doc = handle.write().unwrap();
+            let dest = dir.path().join("private.csv");
+            let ctx = JobRegistry::default().begin("save", Some(1), |_| {});
+            let opts = save_options();
+            let revision = doc.revision();
+            let baseline = (doc.path.clone(), doc.fingerprint());
+            let writer = stage_document_save(&doc, &dest, &opts, &ctx).unwrap();
+            finish_document_save(&mut doc, writer, &opts, revision, baseline, &ctx).unwrap();
+            attach_journal_from_settings(dir.path(), &mut doc);
+            assert_eq!(doc.has_journal(), reenable);
+            doc.set_cell(0, 0, "after save".into()).unwrap();
+            drop(doc.take_journal());
+            let recovery = dir.path().join("recovery");
+            assert_eq!(
+                std::fs::read_dir(&recovery).unwrap().count(),
+                usize::from(reenable)
+            );
+            if reenable {
+                let sessions = journal::scan_recoverable(&recovery);
+                assert_eq!(sessions[0].operation_count, 1);
+                assert_eq!(Path::new(&sessions[0].source_path), dest);
+            }
+        }
+    }
+
+    fn save_options() -> ExportOptions {
+        ExportOptions {
+            delimiter: ";".into(),
+            encoding: "UTF-16LE".into(),
+            quote_style: "minimal".into(),
+            line_ending: "crlf".into(),
+            bom: true,
+            include_headers: true,
+            backup: BackupPolicy::None,
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_column_ids_when_undo_crosses_a_save() {
+        for deleted in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("columns.journal");
+            let dest = dir.path().join("saved.csv");
+            let mut live = Document::from_parsed(
+                1,
+                None,
+                parse(b"a,b\n1,2\n", &ParseSettings::default()).unwrap(),
+                true,
+            );
+            live.attach_journal(
+                journal::JournalWriter::create(journal.clone(), &live.journal_header()).unwrap(),
+            );
+            live.delete_columns(vec![deleted]).unwrap();
+            let ctx = JobRegistry::default().begin("save", Some(1), |_| {});
+            let opts = save_options();
+            let revision = live.revision();
+            let writer = stage_document_save(&live, &dest, &opts, &ctx).unwrap();
+            finish_document_save(&mut live, writer, &opts, revision, (None, None), &ctx).unwrap();
+            live.undo().unwrap();
+            drop(live.take_journal());
+            let (header, records) = journal::read_journal(&journal).unwrap();
+            for open_copy in [false, true] {
+                let mut recovered =
+                    tauri::async_runtime::block_on(recover_baseline(2, &header, open_copy))
+                        .unwrap();
+                recovered.replay_journal_records(&records).unwrap();
+                assert_eq!(recovered.rows(), live.rows());
+                assert_eq!(recovered.column_ids(), live.column_ids());
+                recovered.insert_column(2, "next".into()).unwrap();
+                assert_eq!(recovered.column_ids(), ["c0", "c1", "c2"]);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_remembers_allocated_column_ids_after_the_last_column_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.csv");
+        std::fs::write(&path, b"a\n1\n").unwrap();
+        let mut live = Document::from_parsed(
+            1,
+            Some(path.clone()),
+            parse(b"a,b\n1,2\n", &ParseSettings::default()).unwrap(),
+            true,
+        );
+        live.delete_columns(vec![1]).unwrap();
+        live.mark_saved(None);
+        live.set_fingerprint(util::stat_fingerprint(&path));
+        let mut recovered =
+            tauri::async_runtime::block_on(recover_baseline(2, &live.journal_header(), false))
+                .unwrap();
+        recovered.insert_column(1, "next".into()).unwrap();
+        assert_eq!(recovered.column_ids(), ["c0", "c2"]);
+    }
+
+    #[test]
+    fn saving_adopts_the_actual_format_for_future_saves_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("live.journal");
+        let dest = dir.path().join("orders.csv.gz");
+        let mut doc = Document::from_parsed(
+            1,
+            None,
+            parse(b"id,name\n01,Ada\n", &ParseSettings::default()).unwrap(),
+            true,
+        );
+        doc.attach_journal(
+            journal::JournalWriter::create(journal.clone(), &doc.journal_header()).unwrap(),
+        );
+        doc.set_cell(0, 1, "東京".into()).unwrap();
+        let ctx = JobRegistry::default().begin("save", Some(1), |_| {});
+        let opts = save_options();
+        let revision = doc.revision();
+        let writer = stage_document_save(&doc, &dest, &opts, &ctx).unwrap();
+        assert!(!dest.exists());
+        finish_document_save(&mut doc, writer, &opts, revision, (None, None), &ctx).unwrap();
+        assert!(!doc.is_dirty());
+        let meta = doc.meta();
+        assert_eq!(meta.encoding, "UTF-16LE");
+        assert_eq!(meta.delimiter, ";");
+        assert!(meta.had_bom);
+        assert_eq!(meta.line_ending, "crlf");
+        assert_eq!(doc.fingerprint(), util::stat_fingerprint(&dest));
+        assert!(read_source_bytes(&dest).unwrap().starts_with(&[0xff, 0xfe]));
+        doc.set_cell(0, 0, "02".into()).unwrap();
+        drop(doc.take_journal());
+        let (header, records) = journal::read_journal(&journal).unwrap();
+        let mut recovered =
+            tauri::async_runtime::block_on(recover_baseline(1, &header, false)).unwrap();
+        assert_eq!(recovered.rows()[0], ["01", "東京"]);
+        recovered.replay_journal_records(&records).unwrap();
+        assert_eq!(recovered.rows(), doc.rows());
+    }
+
+    #[test]
+    fn save_commit_checks_for_undo_cancellation_and_competing_save_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("existing.csv");
+        std::fs::write(&dest, b"safe").unwrap();
+        for case in ["undo", "cancel", "save as"] {
+            let mut doc = Document::new_empty(1, 2, 1);
+            doc.set_cell(0, 0, "new".into()).unwrap();
+            let registry = JobRegistry::default();
+            let ctx = registry.begin("save", Some(1), |_| {});
+            let opts = save_options();
+            let revision = doc.revision();
+            let writer = stage_document_save(&doc, &dest, &opts, &ctx).unwrap();
+            match case {
+                "undo" => doc.undo().unwrap(),
+                "cancel" => assert!(registry.cancel(ctx.id)),
+                _ => doc.mark_saved(Some(dir.path().join("second.csv"))),
+            }
+            let before = doc.meta();
+            assert!(
+                finish_document_save(&mut doc, writer, &opts, revision, (None, None), &ctx)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"safe");
+            assert_eq!(doc.meta().dirty, before.dirty);
+            assert_eq!(doc.meta().path, before.path);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn save_guards_external_changes_archives_and_incomplete_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.csv");
+        std::fs::write(&source, b"id,name\n01,Ada\n").unwrap();
+        let mut doc = Document::from_parsed(
+            1,
+            Some(source.clone()),
+            parse(b"id,name\n01,Ada\n", &ParseSettings::default()).unwrap(),
+            true,
+        );
+        doc.set_fingerprint(util::stat_fingerprint(&source));
+        doc.set_cell(0, 0, "02".into()).unwrap();
+        let ctx = JobRegistry::default().begin("save", Some(1), |_| {});
+        let opts = save_options();
+        std::fs::write(&source, b"another app").unwrap();
+        assert!(stage_document_save(&doc, &source, &opts, &ctx).is_err());
+        let copy = dir.path().join("copy.csv");
+        assert!(stage_document_save(&doc, &copy, &opts, &ctx).is_ok());
+        for bad in [
+            ExportOptions {
+                include_headers: false,
+                ..opts.clone()
+            },
+            ExportOptions {
+                quote_style: "never".into(),
+                ..opts.clone()
+            },
+            ExportOptions {
+                delimiter: "·".into(),
+                ..opts.clone()
+            },
+        ] {
+            assert!(stage_document_save(&doc, &copy, &bad, &ctx).is_err());
+        }
+        assert!(stage_document_save(&doc, &dir.path().join("unsafe.zip"), &opts, &ctx).is_err());
+        doc.path = None;
+        doc.set_archive_origin(
+            archive::ArchiveOrigin {
+                archive_path: source.display().to_string(),
+                entry_name: None,
+                archive_fingerprint: None,
+            },
+            None,
+        );
+        assert!(stage_document_save(&doc, &source, &opts, &ctx).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"another app");
+        assert!(doc.is_dirty());
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn reopening_a_saved_gzip_file_uses_the_decoded_csv() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("data.csv.gz");
+        let mut gz = flate2::write::GzEncoder::new(
+            std::fs::File::create(&source).unwrap(),
+            flate2::Compression::default(),
+        );
+        gz.write_all(b"id;name\n01;Ada\n").unwrap();
+        gz.finish().unwrap();
+        let (parsed, fingerprint) =
+            tauri::async_runtime::block_on(parse_file(source.clone(), Some(b';'), None)).unwrap();
+        assert_eq!(parsed.records[0], ["id", "name"]);
+        assert_eq!(parsed.records[1], ["01", "Ada"]);
+        assert_eq!(fingerprint, util::stat_fingerprint(&source));
+    }
+
+    #[test]
+    fn conversion_adds_generated_null_tokens_without_losing_user_schema() {
+        let mut doc = Document::new_empty(1, 2, 1);
+        let mut user = ColumnSchema::new("c0", "id", LogicalType::Text);
+        user.null_tokens = vec!["n/a".into()];
+        user.display_format = Some("thousands".into());
+        doc.set_column_schema(user.clone());
+        let mut generated = ColumnSchema::new("c0", "id", LogicalType::Integer);
+        generated.null_tokens.push("NULL#1".into());
+        let cleared = ColumnSchema::new("c1", "name", LogicalType::Text);
+        apply_columnar_schemas(&mut doc, vec![generated, cleared]);
+        user.null_tokens.push("NULL#1".into());
+        assert_eq!(doc.column_schema_at(0), Some(&user));
+        assert!(doc.column_schema_at(1).is_none());
+    }
 }

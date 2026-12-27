@@ -3,6 +3,7 @@
 // spot to evolve the contract.
 
 import { invoke } from "@tauri-apps/api/core";
+import { checkedMatches } from "./find";
 import type {
   AnnotationExportFormat,
   AnnotationPredicate,
@@ -27,6 +28,7 @@ import type {
   ClusterReport,
   ClusterSpec,
   ColumnProfile,
+  ColumnKind,
   ColumnSummary,
   CompareInfo,
   ComparePage,
@@ -67,7 +69,7 @@ import type {
   FileFingerprint,
   FileProfile,
   FilterGroup,
-  FindMatch,
+  FindMatches,
   FindOptions,
   GroupByPreview,
   GroupBySpec,
@@ -446,7 +448,7 @@ export const startRecipeBatch = (options: BatchOptions) =>
 
 /** The structured report of a finished batch (F25). */
 export const getBatchReport = (jobId: number) =>
-  invoke<BatchReport | null>("get_batch_report", { jobId });
+  invoke<BatchReport | null>("get_batch_report", { jobId, consume: true });
 
 /** Preview a reshape — creates nothing (F23). */
 export const previewReshape = (docId: number, spec: ReshapeSpec, expectedRevision: number) =>
@@ -860,8 +862,12 @@ export const previewReparse = (docId: number, options: OpenOptions, maxRows: num
  * Replace the open document by re-reading its file with new settings.
  * Rejected when the document changed since the preview's revision.
  */
-export const applyReparse = (docId: number, options: OpenOptions, expectedRevision: number) =>
-  invoke<DocumentMeta>("apply_reparse", { docId, options, expectedRevision });
+export const applyReparse = (
+  docId: number,
+  options: OpenOptions,
+  expectedRevision: number,
+  preserveDialect = false,
+) => invoke<DocumentMeta>("apply_reparse", { docId, options, expectedRevision, preserveDialect });
 
 /** The stored fingerprint of the document's backing file, if any. */
 export const getFileFingerprint = (docId: number) =>
@@ -874,7 +880,8 @@ export const checkExternalChange = (docId: number) =>
 export const newDocument = (rows?: number, cols?: number) =>
   invoke<DocumentMeta>("new_document", { rows, cols });
 
-export const closeDocument = (docId: number) => invoke<void>("close_document", { docId });
+export const closeDocument = (docId: number, expectedRevision: number) =>
+  invoke<void>("close_document", { docId, expectedRevision });
 
 export const getMeta = (docId: number) => invoke<DocumentMeta>("get_meta", { docId });
 
@@ -907,25 +914,51 @@ export const getRows = (docId: number, start: number, count: number) =>
 /**
  * Absolute source record numbers for a DISPLAY-row window (F40). Lets the grid
  * place per-row annotation indicators on the right rows under any sort/filter,
- * where display row != record. `null` for a display index past the end.
+ * where display row != record. The window stops at the last visible row.
  */
 export const displayRecords = (docId: number, start: number, count: number) =>
   invoke<(number | null)[]>("display_records", { docId, start, count });
 
-export const selectionStats = (docId: number, rect: CellRect) =>
-  invoke<SelectionStats>("selection_stats", { docId, rect });
+export const selectionStats = (
+  docId: number,
+  rect: CellRect,
+  expectedRevision: number,
+  columns?: number[],
+) => invoke<SelectionStats>("selection_stats", { docId, rect, expectedRevision, columns });
 
-export const columnSummaries = (docId: number) =>
-  invoke<ColumnSummary[]>("column_summaries", { docId });
+export const columnKinds = (docId: number, expectedRevision: number) =>
+  invoke<ColumnKind[]>("column_kinds", { docId, expectedRevision });
+
+export const columnSummaries = (docId: number, expectedRevision: number) =>
+  invoke<ColumnSummary[]>("column_summaries", { docId, expectedRevision });
 
 export const setCell = (docId: number, row: number, col: number, value: string) =>
   invoke<DocumentMeta>("set_cell", { docId, row, col, value });
 
-export const setCells = (docId: number, changes: [number, number, string][]) =>
-  invoke<DocumentMeta>("set_cells", { docId, changes });
+export const setCells = (
+  docId: number,
+  changes: [number, number, string][],
+  expectedRevision: number,
+) => invoke<DocumentMeta>("set_cells", { docId, changes, expectedRevision });
 
-export const paste = (docId: number, anchorRow: number, anchorCol: number, block: string[][]) =>
-  invoke<DocumentMeta>("paste", { docId, anchorRow, anchorCol, block });
+export const fillPattern = (
+  docId: number,
+  source: CellRect,
+  destination: CellRect,
+  columns: number[],
+  expectedRevision: number,
+) =>
+  invoke<DocumentMeta>("fill_pattern", { docId, source, destination, columns, expectedRevision });
+
+export const paste = (
+  docId: number,
+  anchorRow: number,
+  anchorCol: number,
+  block: string[][] | string,
+  columns: number[] | undefined,
+  expectedRevision: number,
+) =>
+  invoke<DocumentMeta>("paste", { docId, anchorRow, anchorCol, block, columns, expectedRevision });
 
 export const insertRows = (docId: number, at: number, count: number) =>
   invoke<DocumentMeta>("insert_rows", { docId, at, count });
@@ -1011,7 +1044,7 @@ export const setViewSort = (docId: number, keys: SortKey[]) =>
 export const resetRowView = (docId: number) => invoke<DocumentMeta>("reset_row_view", { docId });
 
 export const find = (docId: number, options: FindOptions) =>
-  invoke<FindMatch[]>("find", { docId, options });
+  invoke<FindMatches>("find", { docId, options, compact: true }).then(checkedMatches);
 
 export const replaceAll = (docId: number, options: FindOptions, replacement: string) =>
   invoke<ReplaceResult>("replace_all", { docId, options, replacement });
@@ -1202,7 +1235,7 @@ export const jsonImportPreview = (path: string, options?: JsonImportOptions) =>
 
 /** The preview of a finished JSON import scan, by its job id (F33). */
 export const getJsonImportPreview = (jobId: number) =>
-  invoke<JsonImportPreview | null>("get_json_import_preview", { jobId });
+  invoke<JsonImportPreview | null>("get_json_import_preview", { jobId, consume: true });
 
 /**
  * Run a JSON / JSON Lines import as a cancellable "derive" job (F33): the NEW
@@ -1276,7 +1309,7 @@ export const columnarExport = (
 /** The report of a finished columnar export (rows, bytes, per-column
  * invalid-cell counts), by its job id. */
 export const getColumnarExportReport = (jobId: number) =>
-  invoke<ColumnarExportReport | null>("get_columnar_export_report", { jobId });
+  invoke<ColumnarExportReport | null>("get_columnar_export_report", { jobId, consume: true });
 
 // ----- Excel .xlsx interoperability (F34) ----------------------------------
 
@@ -1291,7 +1324,7 @@ export const excelInspect = (path: string) => invoke<number>("excel_inspect", { 
 
 /** The inspection of a finished Excel workbook scan, by its job id (F34). */
 export const getExcelInspect = (jobId: number) =>
-  invoke<ExcelWorkbookInfo | null>("get_excel_inspect", { jobId });
+  invoke<ExcelWorkbookInfo | null>("get_excel_inspect", { jobId, consume: true });
 
 /**
  * Start an import preview of the chosen source/options as a cancellable "scan"
@@ -1304,7 +1337,7 @@ export const excelImportPreview = (path: string, options?: ExcelImportOptions) =
 
 /** The preview of a finished Excel import scan, by its job id (F34). */
 export const getExcelImportPreview = (jobId: number) =>
-  invoke<ExcelImportPreview | null>("get_excel_import_preview", { jobId });
+  invoke<ExcelImportPreview | null>("get_excel_import_preview", { jobId, consume: true });
 
 /**
  * Run an Excel import as a cancellable "derive" job (F34): the selected sheet /
@@ -1509,7 +1542,15 @@ export const applyTagToColumn = (
   tag: string,
   target: TagToColumnTarget,
   expectedRevision: number,
-) => invoke<DocumentMeta>("apply_tag_to_column", { docId, tag, target, expectedRevision });
+  expectedAnnotationsRevision: number,
+) =>
+  invoke<DocumentMeta>("apply_tag_to_column", {
+    docId,
+    tag,
+    target,
+    expectedRevision,
+    expectedAnnotationsRevision,
+  });
 
 /** Export the annotations as versioned JSON or flat CSV (atomic write). An
  * EXPLICIT action — notes never leave through an ordinary data export. */

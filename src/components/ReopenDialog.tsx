@@ -1,6 +1,6 @@
 import { DELIMITER_OPTIONS, ENCODING_OPTIONS } from "../lib/labels";
 import { describeDiff } from "../lib/reopen";
-import { useActiveMeta, useStore } from "../store/useStore";
+import { hasUnsavedChanges, useActiveMeta, useStore } from "../store/useStore";
 import { Modal } from "./Modal";
 
 /**
@@ -10,6 +10,7 @@ import { Modal } from "./Modal";
  */
 export function ReopenDialog() {
   const meta = useActiveMeta();
+  const dirty = useStore((s) => meta != null && hasUnsavedChanges(s, meta));
   const reopen = useStore((s) => s.reopen);
   const close = useStore((s) => s.closeReopenDialog);
   const setOptions = useStore((s) => s.setReopenOptions);
@@ -21,7 +22,7 @@ export function ReopenDialog() {
   const delimiter = options.delimiter ?? preview?.delimiter ?? meta.delimiter;
   const encoding = options.encoding ?? preview?.encoding ?? meta.encoding;
   const hasHeader = options.hasHeaderRow ?? preview?.hasHeaderRow ?? meta.hasHeaderRow;
-  const canConfirm = !loading && preview !== null;
+  const canConfirm = !loading && error === null && preview !== null;
 
   return (
     <Modal
@@ -33,7 +34,7 @@ export function ReopenDialog() {
           <button onClick={close} className={btnGhost}>
             Cancel
           </button>
-          {meta.dirty ? (
+          {dirty ? (
             <>
               <button
                 onClick={() => void confirm(true)}
@@ -65,7 +66,7 @@ export function ReopenDialog() {
       }
     >
       <div className="space-y-3 text-sm">
-        {meta.dirty && (
+        {dirty && (
           <p className="rounded bg-amber-50 px-2 py-1.5 text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
             This document has unsaved edits. Reopening re-reads the file from disk, so the edits
             must be saved or explicitly discarded.
@@ -130,7 +131,7 @@ export function ReopenDialog() {
 
         {loading && <p className="py-4 text-center text-xs text-zinc-400">Reading file…</p>}
 
-        {preview && !loading && (
+        {preview && canConfirm && (
           <>
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400">
               <span className="tabular-nums">

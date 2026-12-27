@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import type { DocumentMeta } from "../types";
 import {
@@ -8,8 +8,25 @@ import {
   profileMatches,
   profileSettingsDiffer,
 } from "./profiles";
+import { setCaseSensitivePaths } from "./project";
 
 describe("profileMatches", () => {
+  afterEach(() => setCaseSensitivePaths(false));
+
+  it("keeps profiles for distinct Linux files and directories separate", () => {
+    setCaseSensitivePaths(true);
+    const file = { type: "exactPath", path: "/Data/Orders.csv" } as const;
+    expect(profileMatches(file, "/Data/Orders.csv")).toBe(true);
+    expect(profileMatches(file, "/Data/orders.csv")).toBe(false);
+    expect(profileMatches(file, "/Data\\Orders.csv")).toBe(false);
+    const directory = { type: "directory", directory: "/Data/" } as const;
+    expect(profileMatches(directory, "/Data/Orders.csv")).toBe(true);
+    expect(profileMatches(directory, "/data/Orders.csv")).toBe(false);
+    expect(profileMatches(directory, "/Data\\Orders.csv")).toBe(false);
+    expect(profileMatches({ type: "directory", directory: "" }, "/data/a.csv")).toBe(false);
+    expect(profileMatches({ type: "directory", directory: "/" }, "/data/a.csv")).toBe(true);
+  });
+
   it("matches exact paths across separators and case", () => {
     expect(
       profileMatches({ type: "exactPath", path: "C:\\Data\\Orders.csv" }, "c:/data/orders.csv"),

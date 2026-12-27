@@ -88,7 +88,9 @@ export function TransformDialog({ onClose }: { onClose: () => void }) {
         setPreviewError(String(e));
       }
     } finally {
-      if (previewRequest.current === request) setWorking(false);
+      // Invalidation discards the result. The button stays locked until
+      // this request settles, so it must unlock even for a stale response.
+      setWorking(false);
     }
   };
 

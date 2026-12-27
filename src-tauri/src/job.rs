@@ -75,6 +75,21 @@ pub enum JobEvent {
 
 type SharedFlags = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
 
+/// Preview and report consumers can transfer the result to their own store.
+/// A caller that omits this flag can still read the same result repeatedly.
+pub(crate) fn read_result<T: Clone>(
+    results: &Mutex<HashMap<u64, T>>,
+    job_id: u64,
+    consume: Option<bool>,
+) -> Option<T> {
+    let mut results = results.lock().ok()?;
+    if consume == Some(true) {
+        results.remove(&job_id)
+    } else {
+        results.get(&job_id).cloned()
+    }
+}
+
 /// Process-wide registry of running jobs, managed by Tauri. Interior mutability
 /// only: commands take it as `State<JobRegistry>` without an outer lock.
 #[derive(Default)]
@@ -204,6 +219,21 @@ impl JobCtx {
         }
     }
 
+    /// A dialog can supersede its scan after the last row was read. Check
+    /// again at publication so abandoned previews don't accumulate in memory.
+    pub(crate) fn store_preview<T>(
+        &self,
+        results: &Mutex<HashMap<u64, T>>,
+        preview: T,
+    ) -> AppResult<()> {
+        let mut results = results
+            .lock()
+            .map_err(|_| AppError::Other("internal preview cache lock error".into()))?;
+        self.check()?;
+        results.insert(self.id, preview);
+        Ok(())
+    }
+
     /// Set (or update) the known total and emit a progress snapshot right away
     /// so the UI can size its progress bar.
     pub fn set_total(&self, total: u64) {
@@ -327,6 +357,33 @@ mod tests {
         let events: Arc<Mutex<Vec<JobEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         (events, move |e| sink.lock().unwrap().push(e))
+    }
+
+    #[test]
+    fn result_reads_release_only_explicitly_consumed_jobs() {
+        let results = Mutex::new(HashMap::from([(1, "first"), (2, "second")]));
+        assert_eq!(read_result(&results, 2, None), Some("second"));
+        assert_eq!(read_result(&results, 2, Some(false)), Some("second"));
+        assert_eq!(read_result(&results, 2, Some(true)), Some("second"));
+        assert_eq!(read_result(&results, 2, None), None);
+        assert_eq!(read_result(&results, 1, Some(true)), Some("first"));
+        assert!(results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_before_publication_does_not_cache_the_preview() {
+        let registry = JobRegistry::default();
+        let results = Mutex::new(HashMap::new());
+        let done = registry.begin("scan", None, |_| {});
+        done.store_preview(&results, "ready").unwrap();
+        let abandoned = registry.begin("scan", None, |_| {});
+        registry.cancel(abandoned.id);
+        assert!(matches!(
+            abandoned.store_preview(&results, "abandoned"),
+            Err(AppError::Cancelled)
+        ));
+        assert_eq!(read_result(&results, done.id, Some(true)), Some("ready"));
+        assert!(results.lock().unwrap().is_empty());
     }
 
     #[test]

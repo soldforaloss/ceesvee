@@ -262,16 +262,31 @@ pub fn compute(doc: &Document, spec: &RepairSpec) -> AppResult<RepairComputed> {
                     continue;
                 }
                 let value = if matches!(spec.op, RepairOp::FillMean) {
-                    numbers.iter().sum::<f64>() / numbers.len() as f64
+                    let sum = numbers.iter().sum::<f64>();
+                    let n = numbers.len() as f64;
+                    if sum.is_finite() {
+                        sum / n
+                    } else {
+                        // A finite mean can have an overflowing intermediate sum.
+                        numbers
+                            .iter()
+                            .enumerate()
+                            .fold(0.0, |mean, (i, &v)| analyze::update_mean(mean, v, i + 1))
+                    }
                 } else {
                     numbers.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
                     let mid = numbers.len() / 2;
                     if numbers.len() % 2 == 1 {
                         numbers[mid]
                     } else {
-                        (numbers[mid - 1] + numbers[mid]) / 2.0
+                        numbers[mid - 1].midpoint(numbers[mid])
                     }
                 };
+                if !value.is_finite() {
+                    return Err(AppError::invalid(
+                        "numeric fill is outside the supported range",
+                    ));
+                }
                 let rendered = format_number(value);
                 fill_values.push((col, rendered.clone()));
                 for (abs, row_cells) in &cells {
@@ -350,7 +365,7 @@ pub fn compute(doc: &Document, spec: &RepairSpec) -> AppResult<RepairComputed> {
                         let (x0, y0) = known[next - 1];
                         let (x1, y1) = known[next];
                         let t = (*abs - x0) as f64 / (x1 - x0) as f64;
-                        Some(y0 + (y1 - y0) * t)
+                        Some(analyze::interpolate(y0, y1, t))
                     };
                     if let Some(v) = value {
                         changes.push((*abs, col, format_number(v)));
@@ -563,6 +578,22 @@ mod tests {
         let mode = compute(&d_mode, &spec(RepairOp::FillMode, vec![0])).unwrap();
         assert_eq!(mode.changes[0].2, "a", "tie -> lexicographically smallest");
         assert_eq!(mode.preview.fill_values, vec![(0, "a".to_string())]);
+    }
+
+    #[test]
+    fn finite_numeric_repairs_avoid_intermediate_overflow() {
+        let d = doc("n,x\n1e308,1\n,1\n1e308,1\n");
+        for op in [RepairOp::FillMean, RepairOp::FillMedian] {
+            let computed = compute(&d, &spec(op, vec![0])).unwrap();
+            assert_eq!(analyze::as_number(&computed.changes[0].2), Some(1e308));
+        }
+        let d = doc(&format!("n,x\n{0},1\n{0},1\n{0},1\n,1\n", f64::MAX));
+        let computed = compute(&d, &spec(RepairOp::FillMean, vec![0])).unwrap();
+        assert_eq!(analyze::as_number(&computed.changes[0].2), Some(f64::MAX));
+        let d = doc("n,x\n-1e308,1\n,1\n1e308,1\n");
+        let op = RepairOp::Interpolate { extrapolate: false };
+        let computed = compute(&d, &spec(op, vec![0])).unwrap();
+        assert_eq!(computed.changes[0].2, "0");
     }
 
     #[test]

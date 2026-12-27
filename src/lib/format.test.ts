@@ -8,7 +8,13 @@ describe("formatNumber", () => {
   });
 
   it("bounds fractional precision", () => {
-    expect(formatNumber(1 / 3)).not.toContain("0.3333333333");
-    expect(formatNumber(2.5)).toContain("2.5");
+    expect(formatNumber(1 / 3)).toBe(
+      (0.333333).toLocaleString(undefined, { maximumFractionDigits: 6 }),
+    );
+    expect(formatNumber(2.5)).toBe((2.5).toLocaleString());
+  });
+
+  it.each([null, undefined, NaN, Infinity, -Infinity])("marks unavailable summaries (%s)", (n) => {
+    expect(formatNumber(n)).toBe("—");
   });
 });

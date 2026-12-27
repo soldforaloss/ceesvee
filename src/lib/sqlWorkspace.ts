@@ -130,17 +130,12 @@ export function isStrictDecimal(raw: string): boolean {
   return digits(s.slice(0, dot)) && digits(s.slice(dot + 1));
 }
 
-const I64_MIN = -(2n ** 63n);
-const I64_MAX = 2n ** 63n - 1n;
-
 function isI64(raw: string): boolean {
   if (!/^[+-]?[0-9]+$/.test(raw)) return false;
-  try {
-    const v = BigInt(raw);
-    return v >= I64_MIN && v <= I64_MAX;
-  } catch {
-    return false;
-  }
+  // Compare magnitudes as digits to preserve i64 precision on older WebKit.
+  const limit = raw.startsWith("-") ? "9223372036854775808" : "9223372036854775807";
+  const digits = raw.replace(/^[+-]?0*/, "");
+  return digits.length < limit.length || (digits.length === limit.length && digits <= limit);
 }
 
 function isCalendarDate(raw: string): boolean {
@@ -148,14 +143,18 @@ function isCalendarDate(raw: string): boolean {
   if (!m) return false;
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
   if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
-  const dt = new Date(Date.UTC(y, mo - 1, d));
+  // Date.UTC treats years 0–99 as 1900–1999. SQL uses the literal year.
+  const dt = new Date(0);
+  dt.setUTCFullYear(y, mo - 1, d);
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
 function isIsoDatetime(raw: string): boolean {
   // `YYYY-MM-DD`(T or space)`HH:MM:SS`(optional `.fff`)(optional `Z`/±HH:MM).
   const m =
-    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(raw);
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/.exec(
+      raw,
+    );
   if (!m) return false;
   if (!isCalendarDate(`${m[1]}-${m[2]}-${m[3]}`)) return false;
   const [h, mi, s] = [Number(m[4]), Number(m[5]), Number(m[6])];
@@ -171,18 +170,18 @@ function isIsoDatetime(raw: string): boolean {
  */
 export function validateParamValue(param: SqlParam): string | null {
   if (param.type === "null") return null;
-  const raw = param.value ?? "";
+  if (param.value == null) return "value required";
   if (param.type === "text") return null; // any string is valid text
-  const t = raw.trim();
+  const t = param.value.trim();
   if (t === "") return "value required";
   switch (param.type) {
     case "integer":
       return isI64(t) ? null : "not a valid integer";
     case "decimal":
-      return isStrictDecimal(t) ? null : "not a valid decimal";
+      return isStrictDecimal(t) && Number.isFinite(Number(t)) ? null : "not a valid decimal";
     case "float": {
-      const v = Number(t);
-      return Number.isFinite(v) ? null : "not a valid number";
+      // JavaScript also parses prefixed hex, binary and octal literals.
+      return !/^0[xbo]/i.test(t) && Number.isFinite(Number(t)) ? null : "not a valid number";
     }
     case "boolean":
       return /^(true|false|1|0)$/i.test(t) ? null : "use true or false";

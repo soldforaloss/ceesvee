@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { formatNumber } from "../lib/format";
+import { columnSummaries } from "../lib/tauri";
 import { useActiveMeta, useStore } from "../store/useStore";
-import type { ColumnKind } from "../types";
+import type { ColumnKind, ColumnSummary } from "../types";
 import { Modal } from "./Modal";
 
 const KIND_STYLES: Record<ColumnKind, string> = {
@@ -14,35 +15,50 @@ const KIND_STYLES: Record<ColumnKind, string> = {
 
 export function SummaryPanel({ onClose }: { onClose: () => void }) {
   const meta = useActiveMeta();
-  const summaries = useStore((s) => s.summaries);
-  const summariesDocId = useStore((s) => s.summariesDocId);
-  const loadSummaries = useStore((s) => s.loadSummaries);
+  const schemaRevision = useStore((s) => s.schemaInfo?.schemaRevision ?? 0);
+  const [rows, setRows] = useState<ColumnSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const id = meta?.id;
+  const revision = meta?.revision;
 
-  // Ensure summaries are fresh for this document when the panel opens.
   useEffect(() => {
-    loadSummaries();
-  }, [loadSummaries]);
+    if (id == null || revision == null) return;
+    let active = true;
+    setRows(null);
+    setError(null);
+    void columnSummaries(id, revision).then(
+      (result) => {
+        if (active) setRows(result);
+      },
+      (failure) => {
+        if (active) setError(String(failure));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [id, revision, schemaRevision]);
 
   if (!meta) return null;
-  const rows = summariesDocId === meta.id ? summaries : null;
 
   return (
     <Modal title="Column summaries" onClose={onClose} size="xl">
       {meta.filtered && (
         <p className="mb-3 rounded bg-violet-50 px-2 py-1.5 text-xs text-violet-700 dark:bg-violet-500/10 dark:text-violet-300">
-          A filter is active. Summaries are computed over all {meta.totalRowCount.toLocaleString()}{" "}
-          rows, not just the visible ones.
+          Summaries ignore the active row filter.
         </p>
       )}
       {rows?.some((cs) => cs.sampled) && (
         <p className="mb-3 rounded bg-amber-50 px-2 py-1.5 text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
-          Read-only (indexed) document: these statistics cover the first{" "}
-          {(rows[0]?.count ?? 0).toLocaleString()} rows, not all{" "}
-          {meta.totalRowCount.toLocaleString()}. Use the column explorer for an exact,
-          whole-document profile.
+          These statistics cover the first {(rows[0]?.count ?? 0).toLocaleString()} rows of{" "}
+          {meta.totalRowCount.toLocaleString()}. Use the column explorer to profile the entire file.
         </p>
       )}
-      {!rows ? (
+      {error ? (
+        <p className="p-3 text-sm text-red-600 dark:text-red-300" role="alert">
+          {error}
+        </p>
+      ) : !rows ? (
         <p className="py-8 text-center text-sm text-zinc-400">Analysing columns…</p>
       ) : (
         <div className="max-h-[60vh] overflow-auto">

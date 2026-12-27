@@ -129,10 +129,9 @@ fn group_rows(
         ctx.set_total(resolved.rows.len() as u64);
     }
 
-    let mut order: Vec<String> = Vec::new();
-    let mut map: HashMap<String, (Vec<String>, Vec<usize>)> = HashMap::new();
+    let mut order: Vec<Vec<String>> = Vec::new();
+    let mut map: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
     let mut considered = 0usize;
-    let mut unique_blanks = 0usize;
 
     let mut i = 0usize;
     doc.visit_rows_at(&resolved.rows, &mut |r, row| {
@@ -153,23 +152,15 @@ fn group_rows(
         }
         considered += 1;
         if blank && !spec.blank_keys_equal {
-            // Blank keys never group: give each its own synthetic identity.
-            unique_blanks += 1;
-            let key = format!("\u{0}blank-{unique_blanks}");
-            map.entry(key.clone()).or_insert_with(|| {
-                order.push(key);
-                (parts.clone(), Vec::new())
-            });
-            // Deliberately no push: a lone member can never form a group.
+            // Count the row but never group it.
             return Ok(true);
         }
-        let key = parts.join("\u{1f}");
-        map.entry(key.clone())
-            .or_insert_with(|| {
-                order.push(key);
-                (parts, Vec::new())
+        // Preserve field boundaries even when a cell contains a separator.
+        map.entry(parts)
+            .or_insert_with_key(|key| {
+                order.push(key.clone());
+                Vec::new()
             })
-            .1
             .push(r);
         Ok(true)
     })?;
@@ -179,9 +170,9 @@ fn group_rows(
 
     let mut groups = Vec::new();
     for key in order {
-        if let Some((parts, members)) = map.remove(&key) {
+        if let Some(members) = map.remove(&key) {
             if members.len() > 1 {
-                groups.push((parts, members));
+                groups.push((key, members));
             }
         }
     }
@@ -316,6 +307,20 @@ mod tests {
         assert_eq!(report.remaining_rows, 3);
         assert_eq!(report.sample_groups[0].key, vec!["x", "1"]);
         assert_eq!(report.sample_groups[0].rows, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn composite_keys_with_embedded_separators_do_not_remove_distinct_rows() {
+        let d = doc_from("a,b\nx\u{1f}y,z\nx,y\u{1f}z\nx\u{1f}y,z");
+        let removals = removal_rows(
+            &d,
+            &spec(vec![0, 1]),
+            &ExportScope::All,
+            DuplicateKeepStrategy::First,
+            None,
+        )
+        .unwrap();
+        assert_eq!(removals, vec![2]);
     }
 
     #[test]

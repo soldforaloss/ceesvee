@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { physicalToDisplay, projectColumns } from "../lib/viewProjection";
 import { useStore } from "../store/useStore";
 
 export interface ColumnMenuState {
@@ -41,7 +42,9 @@ export function ColumnMenu({ state, headers, columnIds, readOnly, onClose }: Col
   const columnLayout = useStore((s) => s.columnLayout);
   const columnId = columnIds[col];
   const isPinned = columnId !== undefined && !!columnLayout?.pinnedColumnIds.includes(columnId);
-  const hasPins = (columnLayout?.pinnedColumnIds.length ?? 0) > 0;
+  const projection = projectColumns(columnIds, columnLayout);
+  const displayCol = physicalToDisplay(projection, col);
+  const hasPins = projection.frozen > 0;
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -137,8 +140,10 @@ export function ColumnMenu({ state, headers, columnIds, readOnly, onClose }: Col
           </MenuItem>
           <MenuItem onClick={() => run(() => requestAutoFit([col]))}>Auto-fit width</MenuItem>
           <MenuItem onClick={() => run(() => requestAutoFit("all"))}>Auto-fit all columns</MenuItem>
-          {!hasPins && (
-            <MenuItem onClick={() => run(() => setFrozenCols(col + 1))}>Freeze up to here</MenuItem>
+          {!hasPins && displayCol != null && (
+            <MenuItem onClick={() => run(() => setFrozenCols(displayCol + 1))}>
+              Freeze up to here
+            </MenuItem>
           )}
           {!hasPins && frozenCols > 0 && (
             <MenuItem onClick={() => run(() => setFrozenCols(0))}>Unfreeze columns</MenuItem>

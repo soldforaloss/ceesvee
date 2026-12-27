@@ -77,7 +77,7 @@ export function projectColumns(columnIds: string[], layout: ColumnLayout | null)
   l.columnOrder.forEach(note);
 
   const hidden = new Set(l.hiddenColumnIds);
-  const pinned = l.pinnedColumnIds.filter((id) => indexOf.has(id) && !hidden.has(id));
+  const pinned = [...new Set(l.pinnedColumnIds)].filter((id) => indexOf.has(id) && !hidden.has(id));
   const pinnedSet = new Set(pinned);
 
   const ordered: string[] = [];

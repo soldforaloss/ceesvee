@@ -74,7 +74,8 @@ export function RecipeDialog({ onClose }: { onClose: () => void }) {
   const [concurrency, setConcurrency] = useState(2);
   const [error, setError] = useState<string | null>(null);
 
-  const running = batch !== null && batch.report === null && batch.error === null;
+  const [starting, setStarting] = useState(false);
+  const running = starting || (batch !== null && batch.report === null && batch.error === null);
   const report = batch?.report ?? null;
 
   const buildRecipe = (): Recipe => ({ version: RECIPE_VERSION, name, steps });
@@ -140,18 +141,19 @@ export function RecipeDialog({ onClose }: { onClose: () => void }) {
         // The dedupe engine rejects empty key lists — a step without keys
         // would fail on every input at run time. Keys are 1-based column
         // NUMBERS (recipes apply positionally across many files).
-        const keyColumns = dedupeKeys
-          .split(",")
-          .map((c) => Number(c.trim()) - 1)
-          .filter((n) => Number.isInteger(n) && n >= 0);
-        if (keyColumns.length === 0) {
+        const keys = dedupeKeys.split(",").map((c) => c.trim());
+        if (
+          keys.some(
+            (key) => !/^\d+$/.test(key) || !Number.isSafeInteger(Number(key)) || Number(key) < 1,
+          )
+        ) {
           setError("list the dedupe key column numbers (1-based, comma-separated)");
           return;
         }
         step = {
           type: "deduplicate",
           spec: {
-            keyColumns,
+            keyColumns: keys.map((key) => Number(key) - 1),
             trim: true,
             caseInsensitive: false,
             collapseWhitespace: false,
@@ -244,13 +246,17 @@ export function RecipeDialog({ onClose }: { onClose: () => void }) {
   };
 
   const run = async (dryRun: boolean) => {
+    setStarting(true);
     setError(null);
     clearBatch();
     try {
-      await api.validateRecipeBatch(buildOptions(dryRun));
-      trackBatch(await api.startRecipeBatch(buildOptions(dryRun)));
+      const options = buildOptions(dryRun);
+      await api.validateRecipeBatch(options);
+      trackBatch(await api.startRecipeBatch(options));
     } catch (e) {
       setError(String(e));
+    } finally {
+      setStarting(false);
     }
   };
 

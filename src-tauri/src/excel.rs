@@ -373,6 +373,9 @@ fn parse_a1_cell(s: &str) -> Option<(u32, u32)> {
     let (letters, digits) = s.split_at(split);
     let col = col_letters_to_index(letters)?;
     let row: u32 = digits.parse().ok()?;
+    if u64::from(col) >= EXCEL_MAX_COLS || u64::from(row) > EXCEL_MAX_ROWS {
+        return None;
+    }
     row.checked_sub(1).map(|r| (r, col))
 }
 
@@ -428,14 +431,23 @@ fn format_excel_datetime(edt: &calamine::ExcelDateTime) -> String {
     if edt.is_duration() {
         // A `[hh]:mm:ss` elapsed-time cell: render the elapsed clock.
         if let Some(d) = edt.as_duration() {
-            let secs = d.num_seconds().max(0);
+            let millis = d.num_milliseconds();
+            let sign = if millis < 0 { "-" } else { "" };
+            let secs = millis.unsigned_abs() / 1000;
+            let ms = millis.unsigned_abs() % 1000;
             let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-            return format!("{h}:{m:02}:{s:02}");
+            return if ms == 0 {
+                format!("{sign}{h}:{m:02}:{s:02}")
+            } else {
+                format!("{sign}{h}:{m:02}:{s:02}.{ms:03}")
+            };
         }
     }
-    let (y, mo, d, h, mi, s, _ms) = edt.to_ymd_hms_milli();
+    let (y, mo, d, h, mi, s, ms) = edt.to_ymd_hms_milli();
     // A pure date (no time component) renders as a date; otherwise a datetime.
-    if h == 0 && mi == 0 && s == 0 {
+    if ms != 0 {
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}.{ms:03}")
+    } else if h == 0 && mi == 0 && s == 0 {
         format!("{y:04}-{mo:02}-{d:02}")
     } else {
         format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
@@ -460,6 +472,7 @@ fn data_to_cell(d: &Data) -> (String, CellKind) {
             if *b { "TRUE" } else { "FALSE" }.to_string(),
             CellKind::Bool,
         ),
+        Data::DateTime(edt) if edt.is_duration() => (format_excel_datetime(edt), CellKind::Text),
         Data::DateTime(edt) => (format_excel_datetime(edt), CellKind::DateTime),
         // ISO date/duration strings are already text; keep them verbatim.
         Data::DateTimeIso(s) => (s.clone(), CellKind::Text),
@@ -471,6 +484,21 @@ fn data_to_cell(d: &Data) -> (String, CellKind) {
 // ---------------------------------------------------------------------------
 // Inspection (the OPEN CHOOSER)
 // ---------------------------------------------------------------------------
+
+/// A formula without a cached value can sit outside calamine's value range.
+fn used_bounds(
+    values: &calamine::Range<Data>,
+    formulas: Option<&calamine::Range<String>>,
+) -> Option<A1Rect> {
+    let cells = values.start().zip(values.end());
+    let expressions = formulas.and_then(|f| f.start().zip(f.end()));
+    match (cells, expressions) {
+        (Some((a, b)), Some((c, d))) => {
+            Some(((a.0.min(c.0), a.1.min(c.1)), (b.0.max(d.0), b.1.max(d.1))))
+        }
+        _ => cells.or(expressions),
+    }
+}
 
 /// Inspect a workbook: sheets (with visibility), tables, named ranges, used
 /// ranges, formula and merged-cell counts, header candidates and a bounded
@@ -543,18 +571,18 @@ pub fn inspect(path: &Path, ctx: Option<&JobCtx>) -> AppResult<WorkbookInfo> {
         };
 
         let (start_row, start_col, used_rows, used_cols, preview_rows, header_candidates) =
-            match &range {
-                Some(r) => {
-                    let (sr, sc) = r.start().unwrap_or((0, 0));
-                    (
-                        sr,
-                        sc,
-                        r.height() as u32,
-                        r.width() as u32,
-                        preview_of(r),
-                        header_candidates(r),
-                    )
-                }
+            match range
+                .as_ref()
+                .and_then(|r| used_bounds(r, formulas.as_ref()).map(|bounds| (r, bounds)))
+            {
+                Some((r, bounds @ ((sr, sc), (er, ec)))) => (
+                    sr,
+                    sc,
+                    er - sr + 1,
+                    ec - sc + 1,
+                    preview_of(r, bounds),
+                    header_candidates(r, sr),
+                ),
                 None => (0, 0, 0, 0, Vec::new(), Vec::new()),
             };
 
@@ -563,16 +591,19 @@ pub fn inspect(path: &Path, ctx: Option<&JobCtx>) -> AppResult<WorkbookInfo> {
             .map(|f| f.used_cells().filter(|(_, _, s)| !s.is_empty()).count() as u64)
             .unwrap_or(0);
         let uncached = match (&range, &formulas) {
-            (Some(values), Some(f)) => f
-                .used_cells()
-                .filter(|(r, c, formula)| {
-                    !formula.is_empty()
-                        && values
-                            .get_value((*r as u32, *c as u32))
-                            .map(|d| d.is_empty())
-                            .unwrap_or(true)
-                })
-                .count() as u64,
+            (Some(values), Some(f)) => {
+                // used_cells() returns offsets relative to the formula range.
+                let (row, col) = f.start().unwrap_or_default();
+                f.used_cells()
+                    .filter(|(r, c, formula)| {
+                        !formula.is_empty()
+                            && values
+                                .get_value((row + *r as u32, col + *c as u32))
+                                .map(|d| d.is_empty())
+                                .unwrap_or(true)
+                    })
+                    .count() as u64
+            }
             _ => 0,
         };
         total_uncached += uncached;
@@ -615,14 +646,18 @@ pub fn inspect(path: &Path, ctx: Option<&JobCtx>) -> AppResult<WorkbookInfo> {
 }
 
 /// Bounded top-left preview of a sheet range.
-fn preview_of(range: &calamine::Range<Data>) -> Vec<Vec<String>> {
-    range
-        .rows()
+fn preview_of(range: &calamine::Range<Data>, ((sr, sc), (er, ec)): A1Rect) -> Vec<Vec<String>> {
+    (sr..=er)
         .take(PREVIEW_ROWS)
         .map(|row| {
-            row.iter()
+            (sc..=ec)
                 .take(PREVIEW_COLS)
-                .map(|cell| data_to_cell(cell).0)
+                .map(|col| {
+                    range
+                        .get_value((row, col))
+                        .map(|cell| data_to_cell(cell).0)
+                        .unwrap_or_default()
+                })
                 .collect()
         })
         .collect()
@@ -631,9 +666,14 @@ fn preview_of(range: &calamine::Range<Data>) -> Vec<Vec<String>> {
 /// Header-row candidates: rows near the top whose non-empty cells are all text
 /// (a numeric/date row is data, not a header). Offsets are relative to the
 /// range start.
-fn header_candidates(range: &calamine::Range<Data>) -> Vec<u32> {
+fn header_candidates(range: &calamine::Range<Data>, start_row: u32) -> Vec<u32> {
     let mut out = Vec::new();
-    for (offset, row) in range.rows().take(HEADER_SCAN_ROWS as usize).enumerate() {
+    let first = range.start().map_or(0, |(row, _)| row - start_row);
+    for (offset, row) in range
+        .rows()
+        .take(HEADER_SCAN_ROWS.saturating_sub(first) as usize)
+        .enumerate()
+    {
         let mut any = false;
         let mut all_text = true;
         for cell in row {
@@ -648,7 +688,7 @@ fn header_candidates(range: &calamine::Range<Data>) -> Vec<u32> {
             }
         }
         if any && all_text {
-            out.push(offset as u32);
+            out.push(first + offset as u32);
             if out.len() >= MAX_HEADER_CANDIDATES {
                 break;
             }
@@ -699,19 +739,9 @@ fn resolve_region(
         let headers = t.columns().to_vec();
         let data = t.data();
         let (start, end) = match (data.start(), data.end()) {
-            // The header row sits directly above the table body.
-            (Some((dr, dc)), Some((er, ec))) => ((dr.saturating_sub(1), dc), (er, ec)),
-            // A table with no body rows: read just its header row if we can
-            // place it, otherwise fall back to header-only.
-            _ => {
-                return Ok(Region {
-                    sheet,
-                    start: (0, 0),
-                    end: (0, 0),
-                    table_headers: Some(headers),
-                    source_label: format!("table \"{table}\""),
-                });
-            }
+            // Calamine already excludes the header when the table has one.
+            (Some(start), Some(end)) => (start, end),
+            _ => ((1, 0), (0, 0)), // empty body, retain the table's column names
         };
         return Ok(Region {
             source_label: format!("table \"{table}\""),
@@ -749,27 +779,13 @@ fn resolve_region(
         .sheet
         .clone()
         .ok_or_else(|| AppError::invalid("choose a sheet, table or named range to import"))?;
-    let range = wb.worksheet_range(&sheet).map_err(|_| {
-        AppError::invalid(format!("no worksheet named \"{sheet}\" in this workbook"))
-    })?;
-    let (used_start, used_end) = match (range.start(), range.end()) {
-        (Some(s), Some(e)) => (s, e),
-        _ => return Err(AppError::invalid(format!("the sheet \"{sheet}\" is empty"))),
-    };
+    // Clip to the used range once values and formulas have both been read.
     let (start, end, label) = match &opts.range {
         Some(a1) => {
-            let (rs, re) = parse_a1_range(a1)?;
-            // Clamp the requested range to the used range.
-            let start = (rs.0.max(used_start.0), rs.1.max(used_start.1));
-            let end = (re.0.min(used_end.0), re.1.min(used_end.1));
-            if start.0 > end.0 || start.1 > end.1 {
-                return Err(AppError::invalid(format!(
-                    "the range {a1} does not overlap any data on sheet \"{sheet}\""
-                )));
-            }
+            let (start, end) = parse_a1_range(a1)?;
             (start, end, format!("sheet \"{sheet}\" range {a1}"))
         }
-        None => (used_start, used_end, format!("sheet \"{sheet}\"")),
+        None => ((0, 0), (u32::MAX, u32::MAX), format!("sheet \"{sheet}\"")),
     };
     Ok(Region {
         sheet,
@@ -797,6 +813,16 @@ fn read_region(
     let (r1, c1) = region.end;
     let n_cols = (c1 - c0 + 1) as usize;
     let n_rows = (r1 - r0 + 1) as usize;
+
+    // A named range can span the entire sheet even if it contains one cell.
+    // This grid must fit in memory before the indexed builder can spill it.
+    let grid_bytes =
+        n_rows as u64 * n_cols as u64 * (size_of::<String>() + size_of::<CellKind>()) as u64;
+    if grid_bytes > crate::index::MEMORY_DECISION_THRESHOLD {
+        return Err(AppError::invalid(
+            "the Excel selection needs over 1 GiB for cells alone — select a smaller range",
+        ));
+    }
 
     // Compute one cell's (text, kind), applying the formula policy but NOT the
     // merged-repeat override (which is layered on afterwards).
@@ -871,11 +897,8 @@ fn read_region(
                 continue;
             }
             let (text, kind, _, _) = cell_at(tr, tc);
-            for r in dim.start.0..=dim.end.0 {
-                for c in dim.start.1..=dim.end.1 {
-                    if r < r0 || r > r1 || c < c0 || c > c1 {
-                        continue;
-                    }
+            for r in dim.start.0.max(r0)..=dim.end.0.min(r1) {
+                for c in dim.start.1.max(c0)..=dim.end.1.min(c1) {
                     let ri = (r - r0) as usize;
                     let ci = (c - c0) as usize;
                     cells[ri][ci] = text.clone();
@@ -946,12 +969,24 @@ fn infer_column(kinds: &[CellKind]) -> LogicalType {
 fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> AppResult<Grid> {
     let mut wb = open(path)?;
     let has_1904 = wb.has_1904_epoch();
-    let region = resolve_region(&mut wb, opts)?;
+    let mut region = resolve_region(&mut wb, opts)?;
 
     let values = wb
         .worksheet_range(&region.sheet)
         .map_err(|_| AppError::invalid(format!("could not read sheet \"{}\"", region.sheet)))?;
-    let formulas = wb.worksheet_formula(&region.sheet).ok();
+    let formulas = wb.worksheet_formula(&region.sheet).map_err(read_err)?;
+    if opts.table.is_none() && opts.named_range.is_none() {
+        let (start, end) = used_bounds(&values, Some(&formulas))
+            .ok_or_else(|| AppError::invalid(format!("the sheet \"{}\" is empty", region.sheet)))?;
+        region.start = (region.start.0.max(start.0), region.start.1.max(start.1));
+        region.end = (region.end.0.min(end.0), region.end.1.min(end.1));
+        if region.start.0 > region.end.0 || region.start.1 > region.end.1 {
+            return Err(AppError::invalid(format!(
+                "{} does not overlap any data",
+                region.source_label
+            )));
+        }
+    }
     let merges = if opts.merged == MergedPolicy::Repeat {
         wb.merge_cells_by_sheet_name(&region.sheet)
             .unwrap_or_default()
@@ -962,19 +997,13 @@ fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> 
     // An empty-body table degrades to a header-only import.
     let region_has_data = region.start.0 <= region.end.0 && region.start.1 <= region.end.1;
     let (mut cells, mut kinds, uncached) = if region_has_data {
-        read_region(&values, formulas.as_ref(), &merges, &region, opts, ctx)?
+        read_region(&values, Some(&formulas), &merges, &region, opts, ctx)?
     } else {
         (Vec::new(), Vec::new(), 0)
     };
 
     // Header extraction.
     let (headers, has_header) = if let Some(table_headers) = region.table_headers {
-        // Tables: the top region row IS the header row; drop it, use the
-        // table's authoritative column names.
-        if region_has_data && !cells.is_empty() {
-            cells.remove(0);
-            kinds.remove(0);
-        }
         (table_headers, true)
     } else {
         match opts.header {
@@ -1021,7 +1050,9 @@ fn materialize(path: &Path, opts: &ExcelImportOptions, ctx: Option<&JobCtx>) -> 
     // Blank-column trimming: drop columns empty in the header AND every data row.
     if opts.trim_blank_columns && n_cols > 0 {
         let keep: Vec<bool> = (0..n_cols)
-            .map(|c| !headers[c].is_empty() || cells.iter().any(|row| !row[c].is_empty()))
+            .map(|c| {
+                (has_header && !headers[c].is_empty()) || cells.iter().any(|row| !row[c].is_empty())
+            })
             .collect();
         if keep.iter().any(|&k| !k) {
             headers = filter_by(&headers, &keep);
@@ -1307,13 +1338,24 @@ fn write_typed(
                 Ok(false)
             }
         }
-        CellState::Valid(TypedValue::Decimal(d)) => match d.to_plain_string().parse::<f64>() {
-            Ok(f) if f.is_finite() => {
-                ws.write_number(row, col, f).map_err(write_err)?;
-                Ok(true)
+        CellState::Valid(TypedValue::Decimal(d)) => {
+            // Keep the original text if converting an exact decimal to an
+            // Excel number would round significant digits or underflow.
+            let plain = d.to_plain_string();
+            let Ok(f) = plain.parse::<f64>() else {
+                return Ok(false);
+            };
+            let canonical = if d.scale == 0 {
+                plain.as_str()
+            } else {
+                plain.trim_end_matches('0').trim_end_matches('.')
+            };
+            if !f.is_finite() || f.to_string() != canonical {
+                return Ok(false);
             }
-            _ => Ok(false),
-        },
+            ws.write_number(row, col, f).map_err(write_err)?;
+            Ok(true)
+        }
         CellState::Valid(TypedValue::Float(f)) => {
             ws.write_number(row, col, f).map_err(write_err)?;
             Ok(true)
@@ -1344,13 +1386,21 @@ fn write_typed(
         CellState::Valid(TypedValue::DateTime(dt)) => {
             // Same 1900..=9999 guard as the date branch, before the `as u16`
             // truncation, so an out-of-range year falls back to text.
-            if !(1900..=9999).contains(&dt.year()) {
+            // The workbook reader preserves milliseconds. Keep finer values
+            // as text so a round trip cannot silently truncate them.
+            if !(1900..=9999).contains(&dt.year()) || !dt.nanosecond().is_multiple_of(1_000_000) {
                 return Ok(false);
             }
+            let seconds = f64::from(dt.second()) + f64::from(dt.nanosecond()) / 1e9;
             let built = ExcelDateTime::from_ymd(dt.year() as u16, dt.month() as u8, dt.day() as u8)
-                .and_then(|d| d.and_hms(dt.hour() as u16, dt.minute() as u8, dt.second() as f64));
+                .and_then(|d| d.and_hms(dt.hour() as u16, dt.minute() as u8, seconds));
             match built {
                 Ok(edt) => {
+                    let datetime_fmt = if dt.nanosecond() == 0 {
+                        datetime_fmt
+                    } else {
+                        &Format::new().set_num_format("yyyy-mm-dd hh:mm:ss.000")
+                    };
                     ws.write_datetime_with_format(row, col, &edt, datetime_fmt)
                         .map_err(write_err)?;
                     Ok(true)
@@ -1548,8 +1598,8 @@ impl ExcelInspectCache {
         Arc::clone(&self.0)
     }
 
-    pub fn get(&self, job_id: u64) -> Option<WorkbookInfo> {
-        self.0.lock().ok()?.get(&job_id).cloned()
+    pub fn get(&self, job_id: u64, consume: Option<bool>) -> Option<WorkbookInfo> {
+        crate::job::read_result(&self.0, job_id, consume)
     }
 }
 
@@ -1562,8 +1612,8 @@ impl ExcelPreviewCache {
         Arc::clone(&self.0)
     }
 
-    pub fn get(&self, job_id: u64) -> Option<ExcelImportPreview> {
-        self.0.lock().ok()?.get(&job_id).cloned()
+    pub fn get(&self, job_id: u64, consume: Option<bool>) -> Option<ExcelImportPreview> {
+        crate::job::read_result(&self.0, job_id, consume)
     }
 }
 
@@ -1629,7 +1679,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(out);
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).unwrap();
-            let name = f.name().to_string();
+            let name = f.name().unwrap().into_owned();
             let mut buf = Vec::new();
             f.read_to_end(&mut buf).unwrap();
             drop(f);
@@ -1653,6 +1703,12 @@ mod tests {
     }
 
     // ----- date systems -------------------------------------------------------
+
+    #[test]
+    fn elapsed_times_keep_sign_and_milliseconds() {
+        let elapsed = CalDateTime::new(-1.5 / 86400.0, ExcelDateTimeType::TimeDelta, false);
+        assert_eq!(format_excel_datetime(&elapsed), "-0:00:01.500");
+    }
 
     #[test]
     fn excel_1900_leap_bug_and_1904_epoch_are_honoured_without_shifting() {
@@ -1878,6 +1934,29 @@ mod tests {
     }
 
     #[test]
+    fn uncached_formulas_outside_stored_values_are_still_imported() {
+        let (dir, path) = book(|wb| {
+            let ws = wb.add_worksheet();
+            ws.write_string(0, 0, "value")?;
+            ws.write_formula(1, 0, Formula::new("1+2").set_result("3"))?;
+            Ok(())
+        });
+        let patched = dir.path().join("no-cache.xlsx");
+        patch_entry(&path, &patched, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace("<v>3</v>", "")
+        });
+        let info = inspect(&patched, None).unwrap();
+        assert_eq!(info.sheets[0].formulas_without_cached_results, 1);
+        assert_eq!(info.sheets[0].used_rows, 2);
+        let opts = ExcelImportOptions {
+            formula: FormulaPolicy::FormulaText,
+            ..sheet_opts("Sheet1")
+        };
+        let (_cache, doc) = import_grid(&patched, &opts);
+        assert_eq!(doc.fetch_rows(&[0]).unwrap()[0], ["=1+2"]);
+    }
+
+    #[test]
     fn formula_without_cached_result_is_flagged_and_imports_blank() {
         let (dir, path) = formula_book();
         // Strip the cached <v> so the formula cell has no stored result, exactly
@@ -1904,6 +1983,20 @@ mod tests {
     // ----- range and table selection ------------------------------------------
 
     #[test]
+    fn sparse_whole_sheet_selection_rejects_unbounded_padding() {
+        let region = Region {
+            sheet: "Sheet1".into(),
+            start: (0, 0),
+            end: ((EXCEL_MAX_ROWS - 1) as u32, (EXCEL_MAX_COLS - 1) as u32),
+            table_headers: None,
+            source_label: "named range".into(),
+        };
+        let values = calamine::Range::<Data>::empty();
+        let result = read_region(&values, None, &[], &region, &sheet_opts("Sheet1"), None);
+        assert!(result.unwrap_err().to_string().contains("1 GiB"));
+    }
+
+    #[test]
     fn a1_range_selection_clips_to_the_requested_rectangle() {
         let (_dir, path) = book(|wb| {
             let ws = wb.add_worksheet();
@@ -1927,6 +2020,25 @@ mod tests {
             doc.fetch_rows(&[0]).unwrap()[0],
             vec!["r1c0".to_string(), "r1c1".to_string()]
         );
+    }
+
+    #[test]
+    fn headerless_table_starting_at_row_one_keeps_its_first_data_row() {
+        let (_dir, path) = book(|wb| {
+            let ws = wb.add_worksheet();
+            ws.write_string(0, 0, "Apple")?;
+            ws.write_string(1, 0, "Pear")?;
+            let table = Table::new().set_name("Inventory").set_header_row(false);
+            ws.add_table(0, 0, 1, 0, &table)?;
+            Ok(())
+        });
+        let opts = ExcelImportOptions {
+            table: Some("Inventory".into()),
+            ..Default::default()
+        };
+        let (_cache, doc) = import_grid(&path, &opts);
+        assert_eq!(doc.n_rows(), 2);
+        assert_eq!(doc.fetch_rows(&[0]).unwrap()[0], ["Apple"]);
     }
 
     #[test]
@@ -1985,6 +2097,23 @@ mod tests {
             doc.fetch_rows(&[0]).unwrap()[0],
             vec!["1".to_string(), "Ada".to_string()]
         );
+    }
+
+    #[test]
+    fn synthetic_headers_do_not_prevent_blank_column_trimming() {
+        let (_dir, path) = book(|wb| {
+            let ws = wb.add_worksheet();
+            ws.write_string(0, 0, "a")?;
+            ws.write_string(0, 2, "c")?;
+            Ok(())
+        });
+        let opts = ExcelImportOptions {
+            header: HeaderMode::None,
+            trim_blank_columns: true,
+            ..sheet_opts("Sheet1")
+        };
+        let (_cache, doc) = import_grid(&path, &opts);
+        assert_eq!(doc.fetch_rows(&[0]).unwrap()[0], ["a", "c"]);
     }
 
     #[test]
@@ -2229,6 +2358,54 @@ mod tests {
     }
 
     #[test]
+    fn typed_excel_export_keeps_fractional_seconds_and_precise_decimals() {
+        let mut doc = doc_from("time,total\n2024-01-02 03:04:05.123,9007199254740993.01\n2024-01-02 03:04:05.123456,1.50\n", true);
+        let ids = doc.column_ids().to_vec();
+        doc.set_column_schema(ColumnSchema::new(
+            ids[0].clone(),
+            "time",
+            LogicalType::Datetime,
+        ));
+        doc.set_column_schema(ColumnSchema::new(
+            ids[1].clone(),
+            "total",
+            LogicalType::Decimal,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("precise.xlsx");
+        let sources = [SheetSource {
+            doc: &doc,
+            name: "Typed".into(),
+            scope: ExportScope::All,
+            expected_revision: doc.revision(),
+            grid_widths_px: None,
+        }];
+        let (_reg, c) = ctx();
+        export(
+            &sources,
+            &dest,
+            &ExcelExportOptions {
+                typed: true,
+                ..Default::default()
+            },
+            &c,
+        )
+        .unwrap();
+        let mut wb: Xlsx<_> = cal_open(&dest).unwrap();
+        let r = wb.worksheet_range("Typed").unwrap();
+        assert!(matches!(r.get_value((1, 0)), Some(Data::DateTime(_))));
+        assert_eq!(
+            r.get_value((1, 1)),
+            Some(&Data::String("9007199254740993.01".into()))
+        );
+        assert_eq!(r.get_value((2, 1)).and_then(|d| d.as_f64()), Some(1.5));
+        let (_cache, imported) = import_grid(&dest, &sheet_opts("Typed"));
+        let rows = imported.fetch_rows(&[0, 1]).unwrap();
+        assert_eq!(rows[0][0], "2024-01-02 03:04:05.123");
+        assert_eq!(rows[1][0], "2024-01-02 03:04:05.123456");
+    }
+
+    #[test]
     fn typed_export_out_of_range_year_falls_back_to_text() {
         // A custom input format can parse a signed year outside Excel's
         // 1900..=9999 window. `67536 as u16 == 2000`, which would pass
@@ -2345,6 +2522,9 @@ mod tests {
             "normalised"
         );
         assert!(parse_a1_range("nonsense").is_err());
+        assert!(parse_a1_range("A1:XFD1048576").is_ok());
+        assert!(parse_a1_range("A1:XFE1048576").is_err());
+        assert!(parse_a1_range("A1:A1048577").is_err());
     }
 
     #[test]

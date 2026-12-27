@@ -31,7 +31,7 @@ export function DbExportDialog() {
   const { form, preview } = st;
   const running = st.jobId != null;
   const blockers = exportBlockers(form, preview);
-  const runnable = canRunExport(form, preview) && !running;
+  const runnable = canRunExport(form, preview) && !running && !st.starting && !st.previewLoading;
   const appendMode = form.mode === "append";
 
   const setOverride = (columnId: string, over: Partial<ColumnOverride>) => {
@@ -60,13 +60,13 @@ export function DbExportDialog() {
               title={blockers[0]}
               className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
             >
-              Export
+              {st.starting ? "Starting…" : "Export"}
             </button>
           )}
         </>
       }
     >
-      <div className="space-y-3 text-sm">
+      <fieldset disabled={running || st.starting} className="min-w-0 space-y-3 text-sm">
         {/* Success report */}
         {st.result && (
           <div className="rounded border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-950/40 dark:text-emerald-300">
@@ -307,7 +307,7 @@ export function DbExportDialog() {
             </span>
           </div>
         )}
-      </div>
+      </fieldset>
     </Modal>
   );
 }

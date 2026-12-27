@@ -43,7 +43,7 @@
 //! the document's existing batched ops, one undo group), JSON/CSV export, and
 //! the versioned sidecar / project-section persistence envelope.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,9 @@ use crate::tabular::{TabularColumn, TabularSource};
 /// Import/export + sidecar/project-section envelope version. Bumped only on an
 /// incompatible format change; unknown fields within a version are tolerated.
 pub const ANNOTATIONS_VERSION: u32 = 1;
+
+/// Handles cross the JS bridge as numbers and must remain distinct there.
+const MAX_HANDLE: u64 = (1 << 53) - 1;
 
 /// Canonical suffix of a document-specific sidecar file, appended to the full
 /// source file name (`orders.csv` → `orders.csv.ceesvee-notes.json`).
@@ -113,6 +116,10 @@ pub struct RowAnchor {
     pub identity: RowIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// An unresolved key survives a change of key columns for later review.
+    /// Never interpret it as a key captured under the replacement columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_key_spec: Option<KeySpec>,
 }
 
 impl RowAnchor {
@@ -238,7 +245,10 @@ impl AnnotationStore {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.tags.is_empty()
+        self.rows.is_empty()
+            && self.tags.is_empty()
+            && self.author.is_none()
+            && self.key_spec.is_none()
     }
 
     /// Guard an annotation-dependent deferred edit: fail with
@@ -339,10 +349,13 @@ impl AnnotationStore {
 
     // ----- row lifecycle ---------------------------------------------------
 
-    fn fresh_handle(&mut self) -> u64 {
+    fn fresh_handle(&mut self) -> AppResult<u64> {
         let h = self.next_handle;
+        if h > MAX_HANDLE {
+            return Err(AppError::invalid("annotation row handles exhausted"));
+        }
         self.next_handle += 1;
-        h
+        Ok(h)
     }
 
     /// Resolve a key column spec to positions in `columns` (by stable id).
@@ -401,6 +414,7 @@ impl AnnotationStore {
         Ok(RowAnchor {
             identity,
             content_hash,
+            previous_key_spec: None,
         })
     }
 
@@ -425,7 +439,7 @@ impl AnnotationStore {
             return Ok(handle);
         }
         let anchor = self.capture_anchor(source, record, ctx)?;
-        let handle = self.fresh_handle();
+        let handle = self.fresh_handle()?;
         self.rows.insert(handle, RowEntry::new(handle, anchor));
         Ok(handle)
     }
@@ -580,6 +594,9 @@ impl AnnotationStore {
         ctx: Option<&JobCtx>,
     ) -> AppResult<()> {
         let new_spec = key_spec.filter(|k| !k.columns.is_empty());
+        if let Some(spec) = &new_spec {
+            Self::key_positions(&source.columns(), spec)?;
+        }
         // Resolve under the CURRENT spec, before it changes.
         let resolution = self.rematch(source, ctx)?;
         // Capture each matched entry's replacement anchor under the NEW spec up
@@ -592,6 +609,15 @@ impl AnnotationStore {
                         *handle,
                         Self::anchor_at(source, new_spec.as_ref(), record, ctx)?,
                     ));
+                }
+            } else if self.key_spec != new_spec {
+                let anchor = &self.rows[handle].anchor;
+                if matches!(anchor.identity, RowIdentity::Key { .. })
+                    && anchor.previous_key_spec.is_none()
+                {
+                    let mut held = anchor.clone();
+                    held.previous_key_spec = self.key_spec.clone();
+                    updates.push((*handle, held));
                 }
             }
         }
@@ -642,7 +668,11 @@ impl AnnotationStore {
         for (handle, entry) in &self.rows {
             match &entry.anchor.identity {
                 RowIdentity::Key { key } => {
-                    by_handle.insert(*handle, resolve_key(key, key_index.as_ref()));
+                    let index = key_index.as_ref().filter(|_| {
+                        entry.anchor.previous_key_spec.is_none()
+                            || entry.anchor.previous_key_spec == self.key_spec
+                    });
+                    by_handle.insert(*handle, resolve_key(key, index));
                 }
                 RowIdentity::SourceRecord { record } => {
                     let resolved = self.resolve_record_direct(source, *record, entry, ctx)?;
@@ -987,6 +1017,7 @@ impl AnnotationStore {
             .collect();
         Ok(TagToColumnPreview {
             revision: doc_revision,
+            annotations_revision: self.revision,
             tag: tag.to_string(),
             rows_affected: writes.len(),
             ambiguous_skipped,
@@ -1001,8 +1032,10 @@ impl AnnotationStore {
         &self,
         source: &dyn TabularSource,
         tag: &str,
+        expected_annotations_revision: u64,
         ctx: Option<&JobCtx>,
     ) -> AppResult<Vec<(u64, String)>> {
+        self.check_revision(expected_annotations_revision)?;
         if !self.tags.contains_key(tag) {
             return Err(AppError::invalid(format!("no such tag: '{tag}'")));
         }
@@ -1458,6 +1491,7 @@ pub struct TagCellSample {
 #[serde(rename_all = "camelCase")]
 pub struct TagToColumnPreview {
     pub revision: u64,
+    pub annotations_revision: u64,
     pub tag: String,
     pub rows_affected: usize,
     pub ambiguous_skipped: usize,
@@ -1487,8 +1521,28 @@ pub struct AnnotationsExport {
     pub key_spec: Option<KeySpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<TagDef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_entries"
+    )]
     pub entries: Vec<RowEntry>,
+}
+
+fn deserialize_entries<'de, D>(deserializer: D) -> Result<Vec<RowEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Vec::<RowEntry>::deserialize(deserializer)?;
+    let mut handles = HashSet::new();
+    for entry in &entries {
+        if entry.handle > MAX_HANDLE || !handles.insert(entry.handle) {
+            return Err(serde::de::Error::custom(
+                "invalid or duplicate annotation row handle",
+            ));
+        }
+    }
+    Ok(entries)
 }
 
 /// Parse a versioned annotations JSON envelope (version probed first).
@@ -1512,13 +1566,12 @@ pub fn parse_export(json: &str) -> AppResult<AnnotationsExport> {
 /// The sidecar path for a source file: its full name plus [`SIDECAR_SUFFIX`]
 /// (`.../orders.csv` → `.../orders.csv.ceesvee-notes.json`).
 pub fn sidecar_path(source: &Path) -> AppResult<PathBuf> {
-    let name = source
+    let mut name = source
         .file_name()
         .ok_or_else(|| AppError::invalid("the source path has no file name"))?
-        .to_string_lossy()
-        .to_string();
-    let parent = source.parent().unwrap_or_else(|| Path::new(""));
-    Ok(parent.join(format!("{name}{SIDECAR_SUFFIX}")))
+        .to_os_string();
+    name.push(SIDECAR_SUFFIX);
+    Ok(source.with_file_name(name))
 }
 
 /// Load a store from a sidecar file (empty store when the file is absent).
@@ -1606,11 +1659,17 @@ impl AnnotationRegistry {
     }
 
     /// Replace the store for `doc_id`.
-    pub fn set(&self, doc_id: u64, store: AnnotationStore) -> AppResult<()> {
+    pub fn set(&self, doc_id: u64, mut store: AnnotationStore) -> AppResult<()> {
         let mut guard = self
             .0
             .lock()
             .map_err(|_| AppError::Other("internal annotation lock error".into()))?;
+        // A loaded sidecar starts at revision zero. Replacing a live store
+        // must invalidate outstanding previews and cached highlights.
+        if let Some(previous) = guard.get(&doc_id) {
+            store.revision = previous.revision;
+            store.bump();
+        }
         guard.insert(doc_id, store);
         Ok(())
     }
@@ -1842,7 +1901,8 @@ mod tests {
         let s = source(&[("1", "Ada"), ("2", "Bob")]);
         store.edit_row_marks(&s, 1, &marks_star(), None).unwrap();
 
-        let dup = source(&[("2", "P"), ("2", "Q")]);
+        // The OLD key happens to be a unique value in the NEW column.
+        let dup = source(&[("2", "2"), ("2", "Q")]);
         store
             .set_key_spec_and_reanchor(&dup, Some(key_spec(&["c1"])), None)
             .unwrap();
@@ -1856,6 +1916,22 @@ mod tests {
             store.rows.values().next().unwrap().star,
             "the note survives for review",
         );
+        let mut restored = AnnotationStore::from_export(store.to_export());
+        assert_eq!(restored.rematch_report(&dup, None).unwrap().matched, 0);
+        restored
+            .set_key_spec_and_reanchor(&s, Some(key_spec(&["c0"])), None)
+            .unwrap();
+        assert_eq!(restored.rematch_report(&s, None).unwrap().matched, 1);
+    }
+
+    #[test]
+    fn missing_key_column_is_rejected_even_before_the_first_note() {
+        let mut store = AnnotationStore::default();
+        let s = source(&[("1", "Ada")]);
+        assert!(store
+            .set_key_spec_and_reanchor(&s, Some(key_spec(&["missing"])), None)
+            .is_err());
+        assert!(store.key_spec().is_none());
     }
 
     #[test]
@@ -2162,11 +2238,20 @@ mod tests {
         assert_eq!(preview.revision, 5);
         assert_eq!(preview.sample.len(), 2);
 
-        let writes = store.tag_to_column_writes(&s, "keep", None).unwrap();
+        assert_eq!(preview.annotations_revision, store.revision());
+        let writes = store
+            .tag_to_column_writes(&s, "keep", preview.annotations_revision, None)
+            .unwrap();
         assert_eq!(
             writes,
             vec![(0, "keep".to_string()), (2, "keep".to_string())]
         );
+        // A change to the tagged rows doesn't bump the document revision.
+        store.edit_row_marks(&s, 1, &tag, None).unwrap();
+        assert!(matches!(
+            store.tag_to_column_writes(&s, "keep", preview.annotations_revision, None),
+            Err(AppError::StaleAnnotationsRevision { .. })
+        ));
     }
 
     // ----- persistence round-trip ------------------------------------------
@@ -2226,6 +2311,33 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_preserves_preferences_before_the_first_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orders.csv");
+        let mut store = AnnotationStore::default();
+        store.set_author(Some("Dana".to_string()));
+        save_sidecar(&src, &store).unwrap();
+        assert_eq!(load_sidecar(&src).unwrap().author(), Some("Dana"));
+        store.set_author(None);
+        store.set_key_spec(Some(key_spec(&["c0"])));
+        save_sidecar(&src, &store).unwrap();
+        assert_eq!(load_sidecar(&src).unwrap().key_spec(), store.key_spec());
+    }
+
+    #[test]
+    fn parse_export_rejects_duplicate_and_unsafe_row_handles() {
+        let mut store = AnnotationStore::default();
+        let s = source(&[("1", "Ada")]);
+        store.edit_row_marks(&s, 0, &marks_star(), None).unwrap();
+        let mut export = store.to_export();
+        export.entries.push(export.entries[0].clone());
+        assert!(parse_export(&serde_json::to_string(&export).unwrap()).is_err());
+        export.entries.pop();
+        export.entries[0].handle = u64::MAX;
+        assert!(parse_export(&serde_json::to_string(&export).unwrap()).is_err());
+    }
+
+    #[test]
     fn parse_export_rejects_unknown_version() {
         let json = format!(
             r#"{{"version": {}, "entries": []}}"#,
@@ -2273,6 +2385,31 @@ mod tests {
         // A pure rematch/view never bumps the revision.
         store.view(&s, 1, None).unwrap();
         assert_eq!(store.revision(), r1);
+    }
+
+    #[test]
+    fn replacing_an_annotation_store_invalidates_existing_previews() {
+        let reg = AnnotationRegistry::default();
+        let previous = reg.with(7, |s| s.revision()).unwrap();
+        let mut notes = AnnotationStore::default();
+        notes.set_author(Some("Ada".into()));
+        reg.set(7, AnnotationStore::from_export(notes.to_export()))
+            .unwrap();
+        let loaded = reg.clone_existing(7).unwrap().unwrap();
+        assert_eq!(loaded.author(), Some("Ada"));
+        assert!(matches!(
+            loaded.check_revision(previous),
+            Err(AppError::StaleAnnotationsRevision { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn distinct_non_utf8_source_names_cannot_share_a_sidecar() {
+        use std::os::unix::ffi::OsStrExt;
+        let first = Path::new(std::ffi::OsStr::from_bytes(b"dir/\xfe.csv"));
+        let second = Path::new(std::ffi::OsStr::from_bytes(b"dir/\xff.csv"));
+        assert_ne!(sidecar_path(first).unwrap(), sidecar_path(second).unwrap());
     }
 
     #[test]
@@ -2331,7 +2468,9 @@ mod tests {
         // The writes apply_tag_to_column would push into the strict column 0.
         let writes = {
             let src = DocumentSource::new(&doc);
-            store.tag_to_column_writes(&src, "review", None).unwrap()
+            store
+                .tag_to_column_writes(&src, "review", store.revision(), None)
+                .unwrap()
         };
         assert_eq!(writes, vec![(1u64, "review".to_string())]);
         let changes: Vec<(usize, usize, String)> = writes

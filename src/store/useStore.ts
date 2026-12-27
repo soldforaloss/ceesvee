@@ -1,10 +1,11 @@
 import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import { ask, open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { writeText as writeClipboard } from "@tauri-apps/plugin-clipboard-manager";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import * as api from "../lib/tauri";
-import { applyReplace } from "../lib/replace";
+import { matchAt, matchCount, matchIndexFrom } from "../lib/find";
 import { rangeConditions, specOf, valueCondition, withAndConditions } from "../lib/explorer";
 import { matchingProfiles, profileFromDocument, profileSettingsDiffer } from "../lib/profiles";
 import {
@@ -45,7 +46,7 @@ import {
   isColumnarPath,
   suggestColumnarFileName,
 } from "../lib/columnar";
-import { buildSpec, suggestTableName, type ExportForm } from "../lib/dbExport";
+import { buildSpec, canRunExport, suggestTableName, type ExportForm } from "../lib/dbExport";
 import { isLegacyEncoding } from "../lib/save";
 import {
   availableOnlyChoices,
@@ -73,7 +74,6 @@ import type {
   AppSettings,
   CellRect,
   ColumnProfile,
-  ColumnSummary,
   DiagnosticsReport,
   DocumentMeta,
   EncodingCompatibility,
@@ -90,6 +90,7 @@ import type {
   FileProfile,
   FilterGroup,
   FindMatch,
+  FindMatches,
   FindOptions,
   JobFinished,
   JobProgress,
@@ -192,10 +193,6 @@ const RECENT_KEY = "ceesvee-recent";
 const THEME_KEY = "ceesvee-theme";
 const MAX_RECENT = 10;
 
-// Debounce timer for the (backend-computed) selection statistics.
-let statsTimer: ReturnType<typeof setTimeout> | null = null;
-// Debounce timer for the (backend-computed) per-column summaries.
-let summariesTimer: ReturnType<typeof setTimeout> | null = null;
 // Debounce timer for the (backend-computed) facet counts + row view (F39), so a
 // burst of value toggles coalesces into one apply+compute round-trip.
 let facetsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -282,24 +279,24 @@ const DB_FILE_FILTERS = [
   { name: "All files", extensions: ["*"] },
 ];
 
-export interface SelectionInfo {
-  count: number;
-  numericCount: number;
-  sum: number;
-  avg: number | null;
-  min: number | null;
-  max: number | null;
+interface SearchSource {
+  revision: number;
+  rect: CellRect | null;
+  layout: ColumnLayout | null;
 }
 
 export interface FindState {
   open: boolean;
+  focusRequest?: number;
+  reveal?: FindMatch;
   query: string;
   replacement: string;
   regex: boolean;
   caseSensitive: boolean;
   wholeCell: boolean;
   inSelection: boolean;
-  matches: FindMatch[];
+  matches: FindMatches;
+  resultFor?: SearchSource;
   index: number;
 }
 
@@ -358,23 +355,6 @@ export interface JumpTarget {
 let jumpNonce = 0;
 let autoFitNonce = 0;
 
-/** Merge per-run selection statistics (F12: split by physical column runs). */
-function mergeStats(parts: SelectionInfo[]): SelectionInfo {
-  const count = parts.reduce((a, p) => a + p.count, 0);
-  const numericCount = parts.reduce((a, p) => a + p.numericCount, 0);
-  const sum = parts.reduce((a, p) => a + p.sum, 0);
-  const mins = parts.map((p) => p.min).filter((m): m is number => m !== null);
-  const maxs = parts.map((p) => p.max).filter((m): m is number => m !== null);
-  return {
-    count,
-    numericCount,
-    sum,
-    avg: numericCount > 0 ? sum / numericCount : null,
-    min: mins.length > 0 ? Math.min(...mins) : null,
-    max: maxs.length > 0 ? Math.max(...maxs) : null,
-  };
-}
-
 /** State of the "Reopen with settings" dialog (active document only). */
 export interface ReopenState {
   open: boolean;
@@ -413,6 +393,7 @@ export interface FileJobState {
 /** A blocked lossy save/export awaiting the user's encoding decision. */
 export interface EncodingIssuesPrompt {
   docId: number;
+  expectedRevision: number;
   path: string;
   options: ExportOptions;
   compat: EncodingCompatibility;
@@ -791,6 +772,8 @@ export interface DbExportState {
   preview: DbExportPreview | null;
   previewLoading: boolean;
   previewError: string | null;
+  /** The database write has been requested but its job ID has not arrived. */
+  starting?: boolean;
   /** Running export job id; null when idle. */
   jobId: number | null;
   processed: number;
@@ -890,6 +873,8 @@ export interface ArchiveLargeConfirmState {
 
 /** Duplicate-finder state (F07), for the ACTIVE document. */
 export interface DedupState {
+  /** The exact options submitted for the running scan or displayed report. */
+  scan: { spec: DedupSpec; scope: ExportScope } | null;
   scanJobId: number | null;
   processed: number;
   total: number | null;
@@ -898,6 +883,7 @@ export interface DedupState {
 }
 
 const initialDedup: DedupState = {
+  scan: null,
   scanJobId: null,
   processed: 0,
   total: null,
@@ -1070,6 +1056,11 @@ function sqlRequestOf(tabs: DocumentMeta[], ws: SqlWorkspaceState): SqlRunReques
   };
 }
 
+/** Restore the empty fields Rust leaves out of project query definitions. */
+function savedQueriesOf(queries: Partial<SavedQuery>[] = []): SavedQuery[] {
+  return queries.map((query) => ({ id: "", name: "", sql: "", params: [], sources: [], ...query }));
+}
+
 const initialFilter: FilterState = {
   open: false,
   spec: {
@@ -1086,12 +1077,14 @@ interface Store {
   tabs: DocumentMeta[];
   activeId: number | null;
   recent: string[];
+  /** Session only, never a copy of discarded edits. */
+  closedPaths: string[];
+  saving: "active" | "all" | null;
   theme: ThemePref;
   /** Bumped to invalidate the grid's row cache after structural changes. */
   dataVersion: number;
   busy: boolean;
   error: string | null;
-  selection: SelectionInfo | null;
   selectionRect: CellRect | null;
   selectedRows: number[];
   selectedCols: number[];
@@ -1126,9 +1119,9 @@ interface Store {
   /** Move the form to a visible record; resets the draft (a draft can't move). */
   setRecordRow: (row: number) => void;
   /** Set one field's drafted raw value (seeds the draft revision on first edit). */
-  setRecordDraftField: (col: number, value: string) => void;
-  /** Discard the whole record draft. */
-  clearRecordDraft: () => void;
+  setRecordDraftField: (col: number, value: string, original?: string) => void;
+  /** A delayed discard may only clear the exact draft the user confirmed. */
+  clearRecordDraft: (docId?: number, expected?: RecordDraft) => void;
   /** Commit a record draft (the changed fields of ONE display row) as one
    * revision-guarded, batched set_cells → one undo op. Clears the draft on
    * success; on a stale revision (the document moved under the draft) discards
@@ -1137,6 +1130,7 @@ interface Store {
     row: number,
     edits: DraftField[],
     expectedRevision: number,
+    docId?: number,
   ) => Promise<SaveDraftResult>;
   /** Replace the ACTIVE document's record-form layout (null = automatic). */
   setRecordLayout: (layout: RecordLayout | null) => void;
@@ -1148,10 +1142,6 @@ interface Store {
   autoFitRequest: { cols: number[] | "all"; nonce: number } | null;
   /** Saved UI state of every non-active document, keyed by document id. */
   uiStates: Record<number, DocumentUiState>;
-  /** Detected per-column type + summary for the active doc (null until loaded). */
-  summaries: ColumnSummary[] | null;
-  /** Which document `summaries` belong to (guards against cross-tab staleness). */
-  summariesDocId: number | null;
   /** Whether the diagnostics side panel is shown. */
   diagnosticsOpen: boolean;
   /** Whether the Changes panel is open (F15). */
@@ -1174,8 +1164,8 @@ interface Store {
    * "Export non-PII columns" must not default to all columns). Consumed and
    * cleared by the dialog.
    */
-  exportPreferredScope: "selectedColumns" | null;
-  setExportPreferredScope: (scope: "selectedColumns" | null) => void;
+  exportPreferredScope: "selectedColumns" | "visibleRows" | null;
+  setExportPreferredScope: (scope: "selectedColumns" | "visibleRows" | null) => void;
   /** Running save/export jobs, keyed by job id (status-bar progress). */
   fileJobs: Record<number, FileJobState>;
   /** A lossy save blocked by the encoding-compatibility scan, if any. */
@@ -1305,7 +1295,7 @@ interface Store {
   cellEditor: { row: number; col: number } | null;
 
   // lifecycle / chrome
-  init: () => void;
+  init: () => () => void;
   setTheme: (theme: ThemePref) => void;
   setError: (error: string | null) => void;
   setModal: (modal: ModalName | null) => void;
@@ -1327,7 +1317,6 @@ interface Store {
   setColumnWidthsBulk: (widths: Record<number, number>) => void;
   resetColumnWidths: () => void;
   setScrollPosition: (row: number, column: number) => void;
-  loadSummaries: () => void;
   /** Invalidate the grid's row cache (e.g. after an out-of-grid cell save). */
   invalidateGrid: () => void;
 
@@ -1375,6 +1364,8 @@ interface Store {
 
   // documents
   openDialog: () => Promise<void>;
+  reopenClosed: () => Promise<void>;
+  clearRecent: () => void;
   /** File picker filtered to JSON / JSON Lines, routed through the open flow. */
   openJsonDialog: () => Promise<void>;
   /** File picker filtered to Parquet / Arrow, routed through the open flow (F32). */
@@ -1383,8 +1374,8 @@ interface Store {
   newDoc: () => Promise<void>;
   closeTab: (id: number) => Promise<void>;
   setHeaderMode: (hasHeader: boolean) => Promise<void>;
-  /** Re-fetch the active document's meta and invalidate the grid cache. */
-  refreshActiveDoc: () => Promise<void>;
+  /** Apply a completed mutation to its source tab. True if that tab is still current. */
+  applyDocumentUpdate: (source: DocumentMeta, updated: DocumentMeta) => boolean;
 
   // indexed read-only mode (F10)
   /** "Open editable" in the open-mode dialog: load fully despite the estimate. */
@@ -1586,7 +1577,7 @@ interface Store {
   /** Preview copying a tag into a column (read-only); null on error. */
   previewTagToColumn: (tag: string) => Promise<TagToColumnPreview | null>;
   /** Copy a tag into a real column as one undoable op; false on error. */
-  applyTagToColumn: (tag: string, target: TagToColumnTarget) => Promise<boolean>;
+  applyTagToColumn: (preview: TagToColumnPreview, target: TagToColumnTarget) => Promise<boolean>;
   /** Export the annotations as JSON / CSV; prompts for a path. */
   exportAnnotationsToFile: (format: AnnotationExportFormat) => Promise<void>;
   /** Note-editor dialog: open on a row note, a cell note, or close. The
@@ -1867,7 +1858,7 @@ interface Store {
   startDuplicateScan: (spec: DedupSpec, scope: ExportScope) => Promise<void>;
   cancelDuplicateScan: () => Promise<void>;
   clearDuplicateReport: () => void;
-  filterToDuplicates: (spec: DedupSpec, scope: ExportScope) => Promise<void>;
+  filterToDuplicates: (spec: DedupSpec, scope: ExportScope) => Promise<boolean>;
   /** Remove duplicates (one undo step). Returns whether it was committed. */
   applyDedup: (
     spec: DedupSpec,
@@ -1921,8 +1912,10 @@ interface Store {
   clearProfileValidation: () => void;
 
   // editing
-  setCell: (row: number, col: number, value: string) => Promise<void>;
-  pasteBlock: (row: number, col: number, block: string[][]) => Promise<void>;
+  setCell: (row: number, col: number, value: string) => Promise<boolean>;
+  trackEdit: <T>(docId: number, operation: Promise<T>) => Promise<T>;
+  pendingCellEdits: (docId?: number) => Promise<boolean> | undefined;
+  pasteBlock: (row: number, col: number, block: string[][] | string) => Promise<void>;
   insertRows: (at: number, count: number) => Promise<void>;
   deleteRows: (indices: number[]) => Promise<void>;
   moveRow: (from: number, to: number) => Promise<void>;
@@ -1933,11 +1926,12 @@ interface Store {
   undo: () => Promise<void>;
   redo: () => Promise<void>;
   saveActive: (saveAs: boolean, exportOptions?: Partial<ExportOptions>) => Promise<void>;
+  saveAllTabs: () => Promise<boolean>;
 
   // find / replace
   setFindOpen: (open: boolean) => void;
   updateFind: (patch: Partial<FindState>) => void;
-  runFind: () => Promise<void>;
+  runFind: (after?: FindMatch) => Promise<void>;
   gotoMatch: (delta: number) => void;
   replaceCurrent: () => Promise<void>;
   replaceAllMatches: () => Promise<void>;
@@ -1960,18 +1954,60 @@ interface Store {
   handleJobFinished: (finished: JobFinished) => Promise<void>;
 }
 
+// Only the active tab's live form is authoritative. Its stored UI snapshot
+// may still contain a draft that has since been saved or discarded.
+function recordForTab(s: Store, id: number) {
+  return s.activeId === id ? s.record : s.uiStates[id]?.record;
+}
+
+export function hasUnsavedChanges(s: Store, tab: DocumentMeta): boolean {
+  return tab.dirty || recordForTab(s, tab.id)?.draftRevision != null;
+}
+
+function sameSearchSource(s: Store, source: SearchSource) {
+  return (
+    s.tabs.find((tab) => tab.id === s.activeId)?.revision === source.revision &&
+    (!s.find.inSelection || (s.selectionRect === source.rect && s.columnLayout === source.layout))
+  );
+}
+
+export function currentFindMatches(s: Store) {
+  return s.find.resultFor && sameSearchSource(s, s.find.resultFor) ? s.find.matches : null;
+}
+
+export function useUnsavedTabs() {
+  return useStore(useShallow((s) => s.tabs.filter((tab) => hasUnsavedChanges(s, tab))));
+}
+
+export function hasOpenEditor(s: Store): boolean {
+  return !!(
+    s.cellEditor ||
+    s.annotationNoteTarget ||
+    (typeof document !== "undefined" && document.querySelector("#portal textarea"))
+  );
+}
+
 function loadRecent(): string[] {
   try {
     const raw = localStorage.getItem(RECENT_KEY);
-    return raw ? (JSON.parse(raw) as string[]) : [];
+    const paths: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(paths)) return [];
+    return paths
+      .filter((path): path is string => typeof path === "string" && path.length > 0)
+      .slice(0, MAX_RECENT);
   } catch {
     return [];
   }
 }
 
 function loadTheme(): ThemePref {
-  const t = localStorage.getItem(THEME_KEY);
-  return t === "light" || t === "dark" || t === "system" ? t : "system";
+  try {
+    const t = localStorage.getItem(THEME_KEY);
+    return t === "light" || t === "dark" ? t : "system";
+  } catch {
+    // A webview without storage can still follow the system theme.
+    return "system";
+  }
 }
 
 function applyThemeClass(theme: ThemePref) {
@@ -1982,6 +2018,10 @@ function applyThemeClass(theme: ThemePref) {
 
 export const useStore = create<Store>((set, get) => {
   // ----- internal helpers -------------------------------------------------
+  const savingDrafts = new Set<number>();
+  const searches = new Map<number, Promise<FindMatches>>();
+  const cellEdits = new Map<Promise<boolean>, number>();
+  let quitAttempt = 0;
 
   const activeMeta = (): DocumentMeta | null => {
     const { tabs, activeId } = get();
@@ -2026,7 +2066,7 @@ export const useStore = create<Store>((set, get) => {
     const uiStates = { ...s.uiStates };
     if (s.activeId != null && s.tabs.some((t) => t.id === s.activeId)) {
       uiStates[s.activeId] = {
-        find: s.find,
+        find: { ...s.find, reveal: undefined },
         filter: s.filter,
         columnWidths: s.columnWidths,
         frozenColumnCount: s.frozenColumnCount,
@@ -2055,7 +2095,6 @@ export const useStore = create<Store>((set, get) => {
       selectionRect: next.selection,
       selectedRows: next.selectedRows,
       selectedCols: next.selectedColumns,
-      selection: null,
       scrollPosition: next.scrollPosition,
       activeExplorerColumn: next.activeExplorerColumn,
       lastExportOptions: next.lastExportOptions,
@@ -2065,9 +2104,8 @@ export const useStore = create<Store>((set, get) => {
       viewSortKeys: next.viewSortKeys,
       viewWarning: next.viewWarning,
       record: next.record,
+      cellEditor: null,
       autoFitRequest: null,
-      summaries: null,
-      summariesDocId: null,
       jumpTarget: null,
       reopen: initialReopen,
       profileSuggestion:
@@ -2113,6 +2151,10 @@ export const useStore = create<Store>((set, get) => {
     };
   };
 
+  // An OS launch or a delayed open can arrive after typing has started.
+  // Add the tab in the background and leave the current editor mounted.
+  const switchOnOpen = (s: Store, id: number) => (hasOpenEditor(s) ? {} : switchPatch(s, id));
+
   /** Surface (or auto-apply) a matching profile after a document opens. */
   const suggestProfileFor = async (meta: DocumentMeta) => {
     const profiles = get().settings?.profiles ?? [];
@@ -2130,7 +2172,7 @@ export const useStore = create<Store>((set, get) => {
 
     // Automatic application requires the profile's explicit opt-in AND a
     // clean document — a dirty document is never silently reparsed.
-    if (profile.autoApply && !current.dirty) {
+    if (profile.autoApply && !hasUnsavedChanges(get(), current)) {
       try {
         const updated = await api.applyReparse(
           meta.id,
@@ -2172,24 +2214,50 @@ export const useStore = create<Store>((set, get) => {
     }));
   };
 
-  /**
-   * Selection scope for find/replace, translated to physical columns. The
-   * backend takes ONE rectangle; a display selection that maps to several
-   * physical runs (reordered columns) is reported as blocked rather than
-   * silently searching the wrong columns.
-   */
-  const findSelectionScope = (
-    inSelection: boolean,
-    rect: CellRect | null,
-  ): { rect?: CellRect; blocked: boolean } => {
-    if (!inSelection || !rect) return { blocked: false };
-    const rects = selectionPhysicalRects(rect);
-    if (rects.length !== 1) return { blocked: true };
-    return { rect: rects[0], blocked: false };
-  };
+  const searchSource = (meta: DocumentMeta, find: FindState): SearchSource => ({
+    revision: meta.revision,
+    rect: find.inSelection ? get().selectionRect : null,
+    layout: find.inSelection ? get().columnLayout : null,
+  });
 
-  const FIND_SELECTION_BLOCKED =
-    "Find in selection isn't available while columns are reordered around the selection — search the whole file, or reset the column order.";
+  const currentSearch = (id: number, find: FindState, source: SearchSource) =>
+    get().activeId === id && get().find.matches === find.matches && sameSearchSource(get(), source);
+
+  // A single displayed rectangle can skip hidden columns or cross reordered
+  // columns. Send the exact source indices only when a rectangle won't do.
+  const findOptions = (find: FindState, source: SearchSource): FindOptions | null => {
+    const { rect, layout, revision } = source;
+    const options: FindOptions = {
+      query: find.query,
+      regex: find.regex,
+      caseSensitive: find.caseSensitive,
+      wholeCell: find.wholeCell,
+      expectedRevision: revision,
+    };
+    if (!find.inSelection) return options;
+    const projected = !layoutIsTrivial(layout);
+    const columns = projected
+      ? get()
+          .selectionRectPhysicalCols()
+          ?.sort((a, b) => a - b)
+      : undefined;
+    if (
+      !rect ||
+      rect.width < 1 ||
+      rect.height < 1 ||
+      (projected && columns?.length !== rect.width)
+    ) {
+      set({
+        find: { ...find, matches: [], index: 0, resultFor: undefined },
+        error: "Select a range of cells to search.",
+      });
+      return null;
+    }
+    options.selection = { ...rect, x: columns?.[0] ?? rect.x };
+    if (columns && columns[columns.length - 1] - columns[0] + 1 !== rect.width)
+      options.columns = columns;
+    return options;
+  };
 
   /** The profile owning the active doc's views (first path match), if any. */
   const viewProfileFor = (meta: DocumentMeta): FileProfile | null => {
@@ -2281,6 +2349,7 @@ export const useStore = create<Store>((set, get) => {
       return;
     }
 
+    if (get().activeId !== meta.id) return;
     // F42: the view's conditional-highlighting rules REPLACE the active set
     // (a view is a complete way of looking — an older view with none clears
     // them). View-only: pushing rules never dirties the document.
@@ -2291,6 +2360,7 @@ export const useStore = create<Store>((set, get) => {
       set({ error: String(e) });
     }
 
+    if (get().activeId !== meta.id) return;
     // F39: restore the view's facet configuration (or clear it when the view
     // has none). Faceting is view-only: it never dirties the document. The
     // config resolves against the CURRENT columns by stable ID; a facet whose
@@ -2339,29 +2409,48 @@ export const useStore = create<Store>((set, get) => {
     // Only restore into the still-active document: layout state is applied
     // to the active slots, and the user may have switched tabs meanwhile.
     if (get().activeId !== meta.id) return;
-    await applyNamedViewInner(view, false).catch(() => undefined);
+    await applyNamedViewInner(view, false);
   };
 
   /** Replace a tab's metadata (dirty/undo flags) without reloading the grid. */
   const refreshMeta = (meta: DocumentMeta) =>
-    set((s) => ({ tabs: s.tabs.map((t) => (t.id === meta.id ? meta : t)) }));
-
-  /** Replace metadata AND invalidate the grid cache (structural change). */
-  const reloadDoc = (meta: DocumentMeta) =>
     set((s) => ({
-      tabs: s.tabs.map((t) => (t.id === meta.id ? meta : t)),
-      dataVersion: s.dataVersion + 1,
-      // Structural mutations drop the backend row view (filter + view sort);
-      // keep the front end's applied-sort mirror in sync with the truth.
-      viewSortKeys:
-        meta.id === s.activeId && !meta.viewSorted && s.viewSortKeys.length > 0
-          ? []
-          : s.viewSortKeys,
+      tabs: s.tabs.map((t) => (t.id === meta.id && t.revision <= meta.revision ? meta : t)),
     }));
 
+  /** Invalidate the grid only for the tab that actually changed. */
+  const reloadDoc = (meta: DocumentMeta, source?: DocumentMeta) => {
+    if (source && source.id !== meta.id) throw new Error("Unexpected document in update response.");
+    const s = get();
+    const current = s.tabs.find((tab) => tab.id === meta.id);
+    // A newer reply may already have landed. Even at the same revision a
+    // concurrent save can have changed the path and cleared the dirty marker.
+    if (
+      !current ||
+      current.revision > meta.revision ||
+      (source && source !== current && current.revision === meta.revision)
+    )
+      return false;
+    const active = meta.id === s.activeId;
+    const saved = s.uiStates[meta.id];
+    set({
+      tabs: s.tabs.map((t) => (t.id === meta.id ? meta : t)),
+      dataVersion: active ? s.dataVersion + 1 : s.dataVersion,
+      // Structural mutations drop the backend row view (filter + view sort);
+      // clear the matching tab's sort, including its snapshot if inactive.
+      viewSortKeys: active && !meta.viewSorted && s.viewSortKeys.length ? [] : s.viewSortKeys,
+      uiStates:
+        !active && !meta.viewSorted && saved?.viewSortKeys.length
+          ? { ...s.uiStates, [meta.id]: { ...saved, viewSortKeys: [] } }
+          : s.uiStates,
+    });
+    return active;
+  };
+
   const pushRecent = (path: string) => {
-    const next = [path, ...get().recent.filter((p) => p !== path)].slice(0, MAX_RECENT);
-    set({ recent: next });
+    const key = pathKey(path);
+    const next = [path, ...get().recent.filter((p) => pathKey(p) !== key)].slice(0, MAX_RECENT);
+    set({ recent: next, closedPaths: get().closedPaths.filter((p) => pathKey(p) !== key) });
     try {
       localStorage.setItem(RECENT_KEY, JSON.stringify(next));
     } catch {
@@ -2385,20 +2474,19 @@ export const useStore = create<Store>((set, get) => {
   };
 
   /** Run a structural mutation against the active doc with error handling. */
-  const mutate = async (fn: (id: number) => Promise<DocumentMeta>, reload = true) => {
+  const mutate = async (fn: (id: number) => Promise<DocumentMeta>) => {
     const id = get().activeId;
     if (id == null) return;
     try {
-      const meta = await fn(id);
-      if (reload) reloadDoc(meta);
-      else refreshMeta(meta);
+      const meta = await get().trackEdit(id, fn(id));
+      reloadDoc(meta);
     } catch (e) {
       set({ error: String(e) });
     }
   };
 
   /**
-   * Persist a document's annotations after an edit (F40), fire-and-forget.
+   * Persist a document's annotations before reporting a successful edit (F40).
    *
    * The two backing stores are mutually exclusive per the spec's migration
    * rule: when a PROJECT is open the annotations live in the project's
@@ -2408,16 +2496,17 @@ export const useStore = create<Store>((set, get) => {
    * the edit rather than dropping it. With no project open the durable store is
    * the source's `.ceesvee-notes.json` sidecar; an empty store deletes it (the
    * backend handles that). A path-less document (new/derived) has nowhere to
-   * write, so this is a no-op there too. Write failures are swallowed — they
-   * surface on the next explicit save/export instead of interrupting an edit.
+   * write, so this is a no-op there too.
    */
-  const persistAnnotationSidecar = (docId: number, path: string | null) => {
+  let annotationEdits = 0;
+  const persistAnnotationSidecar = async (docId: number, path: string | null) => {
     if (get().project) {
+      annotationEdits++;
       if (!get().projectAnnotationsDirty) set({ projectAnnotationsDirty: true });
       return;
     }
     if (!path) return;
-    void api.annotationsSaveSidecar(docId, path).catch(() => undefined);
+    await api.annotationsSaveSidecar(docId, path);
   };
 
   /** Merge a partial update into one document's diagnostics state. */
@@ -2452,20 +2541,52 @@ export const useStore = create<Store>((set, get) => {
     set({ sqlWorkspace: { ...get().sqlWorkspace, ...patch } });
   };
 
-  /**
-   * Run one atomic streaming save job to completion. Returns whether the file
-   * was written (progress streams over the job events into `fileJobs`).
-   */
-  const runSaveJob = async (id: number, path: string, options: ExportOptions): Promise<boolean> => {
-    const meta = get().tabs.find((t) => t.id === id);
-    if (!meta) return false;
+  // projectSetSection replaces the entire list. A pending or failed refresh of
+  // the SQL menu must never turn a one-query edit into an empty project section.
+  let savingQueries = false;
+  const editSavedQueries = async (edit: (saved: SavedQuery[]) => SavedQuery[], notice?: string) => {
+    const project = get().project;
+    if (!project || savingQueries) return;
+    savingQueries = true;
     try {
-      const jobId = await api.startSave(id, path, options, meta.revision);
+      const current = await api.projectGet();
+      if (get().project !== project) return;
+      if (!current || current.meta.path !== project.path) throw new Error("Project changed.");
+      const saved = edit(savedQueriesOf(current.sections.queries));
+      const updated = await api.projectSetSection("queries", saved);
+      if (get().project !== project) return;
+      set({
+        project: updated,
+        sqlWorkspace: { ...get().sqlWorkspace, saved, notice: notice ?? null, error: null },
+      });
+    } catch (e) {
+      if (get().project === project) patchWs({ error: String(e) });
+    } finally {
+      savingQueries = false;
+    }
+  };
+
+  /**
+   * A completed write can be an older snapshot. Only return true if quitting
+   * or reopening is safe for this document.
+   */
+  const runSaveJob = async (
+    id: number,
+    path: string,
+    options: ExportOptions,
+    expectedRevision: number,
+  ): Promise<boolean> => {
+    try {
+      const jobId = await api.startSave(id, path, options, expectedRevision);
       const finished = await awaitJob(jobId);
       if (finished.status === "done") {
         const updated = await api.getMeta(id);
-        refreshMeta(updated);
+        reloadDoc(updated);
         if (updated.path) pushRecent(updated.path);
+        if (hasUnsavedChanges(get(), updated)) {
+          set({ error: "The file was saved, but newer edits are still unsaved." });
+          return false;
+        }
         return true;
       }
       if (finished.status === "failed") {
@@ -2489,16 +2610,46 @@ export const useStore = create<Store>((set, get) => {
     saveAs: boolean,
     exportOptions?: Partial<ExportOptions>,
   ): Promise<boolean> => {
-    const meta = get().tabs.find((t) => t.id === id);
+    const pending = get().pendingCellEdits(id);
+    if (pending && !(await pending)) return false;
+    let meta = get().tabs.find((t) => t.id === id);
     if (!meta) return false;
+    const record = recordForTab(get(), id);
     let path = meta.path;
     if (saveAs || !path) {
-      const chosen = await saveFileDialog({
-        defaultPath: meta.fileName,
-        filters: FILE_FILTERS,
-      });
-      if (!chosen) return false;
-      path = chosen;
+      try {
+        const chosen = await saveFileDialog({
+          defaultPath: meta.fileName,
+          filters: FILE_FILTERS,
+        });
+        if (!chosen) return false;
+        path = chosen;
+      } catch (e) {
+        set({ error: String(e) });
+        return false;
+      }
+    }
+    // Save As cancellation leaves the form untouched. Once a destination is
+    // chosen, commit the draft to its own document before taking the snapshot.
+    if (recordForTab(get(), id)?.draft !== record?.draft) {
+      set({ error: "The record changed while choosing a file. Please save again." });
+      return false;
+    }
+    if (record?.draftRevision != null) {
+      const edits = Object.entries(record.draft).map(([col, value]) => ({
+        col: Number(col),
+        value,
+      }));
+      const result = await get().saveRecordDraft(record.row, edits, record.draftRevision, id);
+      if (result === "stale")
+        set({ error: "The document changed. Review the record before saving." });
+      if (result !== "saved") return false;
+      meta = get().tabs.find((t) => t.id === id);
+      if (!meta) return false;
+      if (recordForTab(get(), id)?.draftRevision != null) {
+        set({ error: "The record has newer edits. Please save again." });
+        return false;
+      }
     }
     const options: ExportOptions = {
       delimiter: meta.delimiter || ",",
@@ -2523,7 +2674,14 @@ export const useStore = create<Store>((set, get) => {
         );
         if (!compat.compatible) {
           set({
-            encodingIssues: { docId: id, path, options, compat, action: { type: "save" } },
+            encodingIssues: {
+              docId: id,
+              expectedRevision: meta.revision,
+              path,
+              options,
+              compat,
+              action: { type: "save" },
+            },
           });
           return false;
         }
@@ -2533,7 +2691,58 @@ export const useStore = create<Store>((set, get) => {
       }
     }
 
-    return runSaveJob(id, path, options);
+    return runSaveJob(id, path, options, meta.revision);
+  };
+
+  // Use the same save path for a batch and for Save all and quit. Never
+  // write intervening edits in a later tab or continue past a cancelled save.
+  const saveChangedTabs = async (attempt?: number): Promise<boolean> => {
+    if (get().saving) return false;
+    set({ saving: "all" });
+    const cancelled = () => attempt != null && attempt !== quitAttempt;
+    const stopped = attempt != null ? "Quit cancelled" : "Save all stopped";
+    try {
+      const pending = get().pendingCellEdits();
+      if ((pending && !(await pending)) || cancelled()) return false;
+      const start = get();
+      const dirty = start.tabs.filter((tab) => hasUnsavedChanges(start, tab));
+      for (const tab of dirty) {
+        const current = get();
+        const latest = current.tabs.find((t) => t.id === tab.id);
+        if (
+          latest?.revision !== tab.revision ||
+          latest.path !== tab.path ||
+          recordForTab(current, tab.id)?.draft !== recordForTab(start, tab.id)?.draft ||
+          current.pendingCellEdits(tab.id)
+        ) {
+          set({
+            error: `${stopped} — “${tab.fileName}” changed. Please review it and save again.`,
+          });
+          return false;
+        }
+        const saved = await saveDocById(tab.id, false);
+        if (cancelled()) return false;
+        if (!saved) {
+          const reason = get().error !== current.error ? get().error : null;
+          set({
+            error: `${stopped} — “${tab.fileName}” was not saved.${reason ? " " + reason : ""}`,
+          });
+          return false;
+        }
+      }
+      const end = get();
+      if (
+        end.tabs.some((tab) => hasUnsavedChanges(end, tab)) ||
+        cellEdits.size ||
+        hasOpenEditor(end)
+      ) {
+        set({ error: `${stopped} — there are newer unsaved changes.` });
+        return false;
+      }
+      return true;
+    } finally {
+      set({ saving: null });
+    }
   };
 
   /** Run one scoped export job to completion (F04). */
@@ -2544,9 +2753,8 @@ export const useStore = create<Store>((set, get) => {
     scope: ExportScope,
     split: SplitOptions,
     writeManifest: boolean,
+    expectedRevision: number,
   ): Promise<boolean> => {
-    const meta = get().tabs.find((t) => t.id === id);
-    if (!meta) return false;
     try {
       const jobId = await api.startExport(
         id,
@@ -2555,7 +2763,7 @@ export const useStore = create<Store>((set, get) => {
         scope,
         split,
         writeManifest,
-        meta.revision,
+        expectedRevision,
       );
       const finished = await awaitJob(jobId);
       if (finished.status === "failed") {
@@ -2620,13 +2828,16 @@ export const useStore = create<Store>((set, get) => {
     const exports: Record<number, AnnotationsExport | null> = {};
     await Promise.all(
       docs.map(async (t) => {
-        fingerprints[t.id] = await api.getFileFingerprint(t.id).catch(() => null);
+        fingerprints[t.id] = await api.getFileFingerprint(t.id);
         // F40: the backend registry is the live source of truth; pull each open
         // document's export envelope so the project absorbs its annotations.
-        exports[t.id] = await api.annotationsGetExport(t.id).catch(() => null);
+        exports[t.id] = await api.annotationsGetExport(t.id);
       }),
     );
-    const state = await api.projectGet().catch(() => null);
+    const state = await api.projectGet();
+    if (!state || get().project !== s.project || state.meta.path !== s.project?.path) {
+      throw new Error("The project changed before it could be saved.");
+    }
     const existingSources = state?.sections.sources ?? [];
     const existingViews = (state?.sections.views as SourceViewsSection[] | undefined) ?? [];
     const existingAnnotations =
@@ -2653,9 +2864,26 @@ export const useStore = create<Store>((set, get) => {
     await api.projectSetSection("annotations", annotations);
   };
 
-  /** Whether an open is currently paused on a user/job decision (F10/F17/F33). */
+  const findOpenTab = (path: string) => {
+    const key = pathKey(path);
+    return get().tabs.find((t) => t.path && pathKey(t.path) === key);
+  };
+
+  // A chooser can disappear before its native command returns a job ID.
+  // An unrelated job completion must not advance the queue during this gap.
+  let startingOpen = false;
   const openIsDeferred = (s: Store): boolean =>
-    s.openDecision != null || s.archivePick != null || s.jsonImport != null || s.indexing != null;
+    startingOpen ||
+    s.openDecision != null ||
+    s.archivePick != null ||
+    s.archiveLargeConfirm != null ||
+    s.jsonImport != null ||
+    s.excelImport != null ||
+    s.columnarOpen != null ||
+    s.dbBrowser != null ||
+    s.indexing != null ||
+    s.derive?.kind === "jsonImport" ||
+    s.derive?.kind === "excelImport";
 
   /**
    * Finalize a fully-opened project: restore tab order/panel layout, reapply
@@ -2681,9 +2909,6 @@ export const useStore = create<Store>((set, get) => {
       explorer: { ...s.explorer, open: panels.explorer },
     }));
 
-    const findTab = (path: string) =>
-      get().tabs.find((t) => t.path && pathKey(t.path) === pathKey(path));
-
     // F40: hydrate each opened source's annotations FROM THE PROJECT SECTION
     // (authoritative over any sidecar), by matching the section's stable source
     // id to the plan entry that opened the tab. A source still pending a
@@ -2694,7 +2919,7 @@ export const useStore = create<Store>((set, get) => {
     const bySourceId = new Map(savedAnnotations.map((a) => [a.sourceId, a]));
     for (const entry of plan.entries) {
       const saved = bySourceId.get(entry.sourceId);
-      const tab = saved ? findTab(entry.path) : undefined;
+      const tab = saved ? findOpenTab(entry.path) : undefined;
       if (!saved || !tab) continue;
       await api.annotationsLoadExport(tab.id, saved.annotations).catch(() => undefined);
     }
@@ -2710,7 +2935,7 @@ export const useStore = create<Store>((set, get) => {
     ];
     for (const entry of reapplyOrder) {
       if (!entry.reapplyViews || !entry.activeViewId) continue;
-      const tab = findTab(entry.path);
+      const tab = findOpenTab(entry.path);
       if (!tab) continue;
       const view = entry.views.find((v) => v.id === entry.activeViewId);
       if (!view) continue;
@@ -2721,7 +2946,7 @@ export const useStore = create<Store>((set, get) => {
     }
     // End focused on the saved active tab when it actually opened.
     const activeEntry = plan.entries.find((e) => e.sourceId === plan.activeTab);
-    const activeTab = activeEntry ? findTab(activeEntry.path) : undefined;
+    const activeTab = activeEntry ? findOpenTab(activeEntry.path) : undefined;
     if (activeTab) set((s) => switchPatch(s, activeTab.id));
 
     set({
@@ -2740,6 +2965,7 @@ export const useStore = create<Store>((set, get) => {
   // re-invoke the pump when a source settles, and any re-entrant call while it
   // is mid-flight (awaiting an openPath) must be ignored.
   let pumpingProjectOpen = false;
+  const queuedPaths: string[] = [];
 
   /**
    * Drive a queued project open one source at a time through the ordinary open
@@ -2755,12 +2981,20 @@ export const useStore = create<Store>((set, get) => {
     try {
       for (;;) {
         const pending = get().projectOpenPending;
-        if (!pending) return;
+        // Shell launches and drops use the same single set of choosers as
+        // project sources. Finish the project baseline before adding extra tabs.
+        if (!pending) {
+          if (openIsDeferred(get())) return;
+          const path = queuedPaths.shift();
+          if (path == null) return;
+          await openPathNow(path);
+          continue;
+        }
         const step = nextProjectOpenStep(pending.remaining, openIsDeferred(get()));
         if (step.kind === "wait") return;
         if (step.kind === "finalize") {
           await finalizeProjectOpen(pending.plan);
-          return;
+          continue;
         }
         set({ projectOpenPending: { plan: pending.plan, remaining: step.remaining } });
         // A restore is non-interactive: a columnar (Parquet / Arrow) source
@@ -2771,11 +3005,31 @@ export const useStore = create<Store>((set, get) => {
         if (restoreOpenRoute(step.path) === "columnarIndexed") {
           await get().openColumnarRestore(step.path);
         } else {
-          await get().openPath(step.path);
+          await openPathNow(step.path);
         }
       }
     } finally {
       pumpingProjectOpen = false;
+    }
+  };
+
+  // The registered job now owns the open. If it failed to start or already
+  // finished, let the next waiting source proceed.
+  const finishStartingOpen = () => {
+    startingOpen = false;
+    void pumpProjectOpen();
+  };
+
+  const reportDeriveError = (kind: DeriveState["kind"], message: string) => {
+    // A dismissed import cannot show inline errors. Keep the failure visible
+    // without carrying it over to the next file's dialog.
+    if (
+      (kind === "jsonImport" && !get().jsonImport) ||
+      (kind === "excelImport" && !get().excelImport)
+    ) {
+      set({ error: message });
+    } else {
+      set({ deriveError: message });
     }
   };
 
@@ -2793,10 +3047,99 @@ export const useStore = create<Store>((set, get) => {
     await pumpProjectOpen();
   };
 
+  const openPathNow = async (path: string) => {
+    const existing = findOpenTab(path);
+    if (existing) {
+      set((s) => switchOnOpen(s, existing.id));
+      return;
+    }
+    // F17: compressed files route through extraction first.
+    const lower = path.toLowerCase();
+    if (lower.endsWith(".zip")) {
+      set({ busy: true });
+      try {
+        const entries = await api.listArchiveEntries(path);
+        const openable = entries.filter((e) => !e.encrypted);
+        if (openable.length === 1 && entries.length === 1) {
+          set({ busy: false });
+          await get().startArchiveExtract(path, openable[0].name, false);
+        } else {
+          set({ busy: false, archivePick: { path, entries } });
+        }
+      } catch (e) {
+        set({ error: String(e), busy: false });
+      }
+      return;
+    }
+    if (lower.endsWith(".gz")) {
+      await get().startArchiveExtract(path, null, false);
+      return;
+    }
+    // F33: structured JSON / JSON Lines routes through the import preview
+    // dialog instead of the CSV open path.
+    if (lower.endsWith(".json") || lower.endsWith(".jsonl") || lower.endsWith(".ndjson")) {
+      await get().openJsonImport(path);
+      return;
+    }
+    // F32: Parquet / Arrow IPC route through the inspect dialog (metadata,
+    // schema, open-indexed vs convert-editable choice).
+    if (isColumnarPath(path)) {
+      await get().openColumnarInspect(path);
+      return;
+    }
+    // F34: Excel workbooks route through the open chooser (sheet/table/range
+    // selection + import options), never the CSV open path.
+    if (lower.endsWith(".xlsx")) {
+      await get().openExcelImport(path);
+      return;
+    }
+    // F35: SQLite databases route to the database browser (schema + previews),
+    // not the CSV open path.
+    if (
+      lower.endsWith(".sqlite") ||
+      lower.endsWith(".sqlite3") ||
+      lower.endsWith(".db") ||
+      lower.endsWith(".db3")
+    ) {
+      await get().openDatabasePath(path);
+      return;
+    }
+    // Let App dismiss the previous file's error toast on its normal timer.
+    // The next queued file can start before React renders the failure.
+    set({ busy: true });
+    try {
+      // F10: estimate the in-memory cost first. Large files pause here and
+      // let the user pick editable vs indexed read-only.
+      const estimate = await api.probeOpen(path);
+      if (estimate.needsDecision) {
+        set({ busy: false, openDecision: { path, estimate } });
+        return;
+      }
+      const meta = await api.openFile(path);
+      set((s) => ({
+        ...switchOnOpen(s, meta.id),
+        tabs: [...s.tabs, meta],
+        busy: false,
+      }));
+      pushRecent(path);
+      // F40: hydrate annotations from the source's sidecar so bookmarks /
+      // tags / notes persist across sessions when no project is open.
+      void get().hydrateAnnotationsFromSidecar(meta.id, meta.path);
+      // The saved layout belongs to the active tab. Finish restoring it
+      // before the next queued file can replace that tab's live view.
+      await suggestProfileFor(meta);
+      await restoreLastViewFor(meta);
+    } catch (e) {
+      set({ error: String(e), busy: false });
+    }
+  };
+
   return {
     tabs: [],
     activeId: null,
     recent: [],
+    closedPaths: [],
+    saving: null,
     theme: "system",
     dataVersion: 0,
     busy: false,
@@ -2805,7 +3148,6 @@ export const useStore = create<Store>((set, get) => {
     paletteOpen: false,
     paletteArgCommandId: null,
     cellEditor: null,
-    selection: null,
     selectionRect: null,
     selectedRows: [],
     selectedCols: [],
@@ -2825,8 +3167,6 @@ export const useStore = create<Store>((set, get) => {
     recordFormOpen: false,
     autoFitRequest: null,
     uiStates: {},
-    summaries: null,
-    summariesDocId: null,
     diagnosticsOpen: false,
     changesOpen: false,
     diagnostics: {},
@@ -2895,23 +3235,30 @@ export const useStore = create<Store>((set, get) => {
       const theme = loadTheme();
       applyThemeClass(theme);
       set({ recent: loadRecent(), theme });
-      window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      const media = window.matchMedia("(prefers-color-scheme: dark)");
+      const updateTheme = () => {
         if (get().theme === "system") applyThemeClass("system");
-      });
+      };
+      media.addEventListener("change", updateTheme);
+      let disposed = false;
       // Load persisted profiles (corrupt files fall back to defaults in Rust).
       void api
         .getSettings()
-        .then((settings) => set({ settings }))
-        .catch(() => set({ settings: { version: 1, profiles: [] } }));
+        .then((settings) => !disposed && set({ settings }))
+        .catch(() => !disposed && set({ settings: { version: 1, profiles: [] } }));
       // F16: offer crash recovery when journals survived a previous session.
       void api
         .listRecoverySessions()
         .then((sessions) => {
-          if (sessions.length > 0) {
+          if (!disposed && sessions.length > 0) {
             set({ recoverySessions: sessions, activeModal: "recovery" });
           }
         })
         .catch(() => undefined);
+      return () => {
+        disposed = true;
+        media.removeEventListener("change", updateTheme);
+      };
     },
 
     setModal: (modal) => set({ activeModal: modal }),
@@ -2958,29 +3305,8 @@ export const useStore = create<Store>((set, get) => {
 
     setActive: (id) => set((s) => switchPatch(s, id)),
 
-    setSelection: (rect, rows, cols) => {
-      set({ selectionRect: rect, selectedRows: rows, selectedCols: cols });
-      if (statsTimer !== null) clearTimeout(statsTimer);
-      const id = get().activeId;
-      if (id === null || !rect || rect.width * rect.height <= 1) {
-        set({ selection: null });
-        return;
-      }
-      // Compute aggregates in Rust over the full range (the front-end cache only
-      // holds the visible window, so client-side stats would be wrong for large
-      // selections). Debounced and guarded against stale results. Under a
-      // non-trivial column layout (F12) the display rectangle maps to one or
-      // more PHYSICAL column runs; stats are computed per run and merged, so
-      // they stay correct with hidden or reordered columns.
-      statsTimer = setTimeout(() => {
-        const rects = selectionPhysicalRects(rect);
-        void Promise.all(rects.map((r) => api.selectionStats(id, r)))
-          .then((parts) => {
-            if (get().selectionRect === rect) set({ selection: mergeStats(parts) });
-          })
-          .catch(() => undefined);
-      }, 120);
-    },
+    setSelection: (rect, rows, cols) =>
+      set({ selectionRect: rect, selectedRows: rows, selectedCols: cols }),
 
     setFrozenCols: (count) => set({ frozenColumnCount: Math.max(0, count) }),
 
@@ -3239,12 +3565,7 @@ export const useStore = create<Store>((set, get) => {
       const meta = activeMeta();
       if (!rect || !meta) return null;
       const layout = get().columnLayout;
-      const projection = layoutIsTrivial(layout) ? null : projectColumns(meta.columnIds, layout);
-      const cols: number[] = [];
-      for (let c = rect.x; c < rect.x + rect.width; c++) {
-        cols.push(projection ? (projection.physical[c] ?? c) : c);
-      }
-      return cols;
+      return projectColumns(meta.columnIds, layout).physical.slice(rect.x, rect.x + rect.width);
     },
 
     invalidateGrid: () => set((s) => ({ dataVersion: s.dataVersion + 1 })),
@@ -3265,28 +3586,42 @@ export const useStore = create<Store>((set, get) => {
       }, 250);
     },
 
-    loadSummaries: () => {
-      const id = get().activeId;
-      if (id == null) {
-        set({ summaries: null, summariesDocId: null });
-        return;
+    openDialog: async () => {
+      try {
+        const selected = await openFileDialog({ multiple: true, filters: FILE_FILTERS });
+        if (selected == null) return;
+        const paths = Array.isArray(selected) ? selected : [selected];
+        if (paths.some((path) => typeof path !== "string" || !path)) {
+          throw new Error("The file picker returned an invalid path.");
+        }
+        const seen = new Set<string>();
+        for (const path of paths) {
+          const key = pathKey(path);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          queuedPaths.push(path);
+        }
+        await pumpProjectOpen();
+      } catch (e) {
+        set({ error: String(e) });
       }
-      // Computed in Rust over the full document (the front-end cache only holds
-      // the visible window). Debounced and guarded against a tab switch.
-      if (summariesTimer !== null) clearTimeout(summariesTimer);
-      summariesTimer = setTimeout(() => {
-        void api
-          .columnSummaries(id)
-          .then((summaries) => {
-            if (get().activeId === id) set({ summaries, summariesDocId: id });
-          })
-          .catch(() => undefined);
-      }, 150);
     },
 
-    openDialog: async () => {
-      const selected = await openFileDialog({ multiple: false, filters: FILE_FILTERS });
-      if (typeof selected === "string") await get().openPath(selected);
+    reopenClosed: async () => {
+      const path = get().closedPaths[0];
+      if (!path || pumpingProjectOpen || openIsDeferred(get())) return;
+      // A successful open consumes the path in pushRecent. Leave it in
+      // place if a network file is unavailable or the user cancels.
+      await get().openPath(path);
+    },
+
+    clearRecent: () => {
+      try {
+        localStorage.removeItem(RECENT_KEY);
+        set({ recent: [], closedPaths: [] });
+      } catch (e) {
+        set({ error: `Could not clear recent files. ${String(e)}` });
+      }
     },
 
     openJsonDialog: async () => {
@@ -3305,128 +3640,48 @@ export const useStore = create<Store>((set, get) => {
     },
 
     openPath: async (path) => {
-      const existing = get().tabs.find((t) => t.path === path);
-      if (existing) {
-        set((s) => switchPatch(s, existing.id));
-        return;
-      }
-      // F17: compressed files route through extraction first.
-      const lower = path.toLowerCase();
-      if (lower.endsWith(".zip")) {
-        set({ busy: true, error: null });
-        try {
-          const entries = await api.listArchiveEntries(path);
-          const openable = entries.filter((e) => !e.encrypted);
-          if (openable.length === 1 && entries.length === 1) {
-            set({ busy: false });
-            await get().startArchiveExtract(path, openable[0].name, false);
-          } else {
-            set({ busy: false, archivePick: { path, entries } });
-          }
-        } catch (e) {
-          set({ error: String(e), busy: false });
-        }
-        return;
-      }
-      if (lower.endsWith(".gz")) {
-        await get().startArchiveExtract(path, null, false);
-        return;
-      }
-      // F33: structured JSON / JSON Lines routes through the import preview
-      // dialog instead of the CSV open path.
-      if (lower.endsWith(".json") || lower.endsWith(".jsonl") || lower.endsWith(".ndjson")) {
-        await get().openJsonImport(path);
-        return;
-      }
-      // F32: Parquet / Arrow IPC route through the inspect dialog (metadata,
-      // schema, open-indexed vs convert-editable choice).
-      if (isColumnarPath(path)) {
-        await get().openColumnarInspect(path);
-        return;
-      }
-      // F34: Excel workbooks route through the open chooser (sheet/table/range
-      // selection + import options), never the CSV open path.
-      if (lower.endsWith(".xlsx")) {
-        await get().openExcelImport(path);
-        return;
-      }
-      // F35: SQLite databases route to the database browser (schema + previews),
-      // not the CSV open path.
-      if (
-        lower.endsWith(".sqlite") ||
-        lower.endsWith(".sqlite3") ||
-        lower.endsWith(".db") ||
-        lower.endsWith(".db3")
-      ) {
-        await get().openDatabasePath(path);
-        return;
-      }
-      set({ busy: true, error: null });
-      try {
-        // F10: estimate the in-memory cost first. Large files pause here and
-        // let the user pick editable vs indexed read-only.
-        const estimate = await api.probeOpen(path);
-        if (estimate.needsDecision) {
-          set({ busy: false, openDecision: { path, estimate } });
-          return;
-        }
-        const meta = await api.openFile(path);
-        set((s) => ({
-          ...switchPatch(s, meta.id),
-          tabs: [...s.tabs, meta],
-          busy: false,
-        }));
-        pushRecent(path);
-        // F40: hydrate annotations from the source's sidecar so bookmarks /
-        // tags / notes persist across sessions when no project is open.
-        void get().hydrateAnnotationsFromSidecar(meta.id, meta.path);
-        void suggestProfileFor(meta)
-          .then(() => restoreLastViewFor(meta))
-          .catch(() => undefined);
-      } catch (e) {
-        set({ error: String(e), busy: false });
-      }
+      queuedPaths.push(path);
+      await pumpProjectOpen();
     },
 
     // ----- indexed read-only mode (F10) --------------------------------------
 
     confirmOpenEditable: async () => {
       const decision = get().openDecision;
-      if (!decision) return;
+      if (!decision || startingOpen) return;
+      startingOpen = true;
       set({ openDecision: null, busy: true, error: null });
       try {
         if (decision.archiveToken != null) {
           // F17: consume the parked extraction as a fully in-memory doc.
           const started = await api.openArchiveDocument(decision.archiveToken, "editable");
           const meta = await api.getMeta(started.docId);
-          set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta], busy: false }));
+          set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta], busy: false }));
           pushRecent(decision.path);
           void get().hydrateAnnotationsFromSidecar(meta.id, meta.path);
           return;
         }
         const meta = await api.openFile(decision.path, { forceInMemory: true });
         set((s) => ({
-          ...switchPatch(s, meta.id),
+          ...switchOnOpen(s, meta.id),
           tabs: [...s.tabs, meta],
           busy: false,
         }));
         pushRecent(decision.path);
         void get().hydrateAnnotationsFromSidecar(meta.id, meta.path);
-        void suggestProfileFor(meta)
-          .then(() => restoreLastViewFor(meta))
-          .catch(() => undefined);
+        await suggestProfileFor(meta);
+        await restoreLastViewFor(meta);
       } catch (e) {
         set({ error: String(e), busy: false });
       } finally {
-        // The in-memory tab is now open (or failed): resume a queued project
-        // open paused on this large-file decision.
-        void pumpProjectOpen();
+        finishStartingOpen();
       }
     },
 
     confirmOpenIndexed: async () => {
       const decision = get().openDecision;
-      if (!decision) return;
+      if (!decision || startingOpen) return;
+      startingOpen = true;
       set({ openDecision: null, error: null });
       try {
         if (decision.archiveToken != null) {
@@ -3461,9 +3716,7 @@ export const useStore = create<Store>((set, get) => {
       } catch (e) {
         set({ error: String(e) });
       } finally {
-        // On success the indexing job now owns the open (its completion resumes
-        // the queue); if starting it threw, resume here so the queue isn't stuck.
-        void pumpProjectOpen();
+        finishStartingOpen();
       }
     },
 
@@ -3508,21 +3761,16 @@ export const useStore = create<Store>((set, get) => {
     startClusterScan: async (spec) => {
       const meta = activeMeta();
       if (!meta || get().cluster.scanJobId != null) return;
+      // Never pair a previous report with this scan's scope, even on failure.
+      const pending = { ...initialCluster, scanScope: spec.scope };
+      set({ cluster: pending });
       try {
         const jobId = await api.startClusterScan(meta.id, spec, meta.revision);
-        set((s) => ({
-          cluster: {
-            ...s.cluster,
-            scanJobId: jobId,
-            processed: 0,
-            total: null,
-            scanScope: spec.scope,
-            error: null,
-          },
-        }));
+        if (get().cluster !== pending) return;
+        set({ cluster: { ...pending, scanJobId: jobId } });
         consumeEarlyFinish(jobId);
       } catch (e) {
-        set((s) => ({ cluster: { ...s.cluster, error: String(e) } }));
+        if (get().cluster === pending) set({ cluster: { ...pending, error: String(e) } });
       }
     },
 
@@ -3559,14 +3807,15 @@ export const useStore = create<Store>((set, get) => {
     startSemanticScan: async () => {
       const meta = activeMeta();
       if (!meta || get().semantic.scanJobId != null) return;
+      const pending = { ...initialSemantic };
+      set({ semantic: pending });
       try {
         const jobId = await api.startSemanticScan(meta.id, meta.revision);
-        set((s) => ({
-          semantic: { ...s.semantic, scanJobId: jobId, processed: 0, total: null, error: null },
-        }));
+        if (get().semantic !== pending) return;
+        set({ semantic: { ...pending, scanJobId: jobId } });
         consumeEarlyFinish(jobId);
       } catch (e) {
-        set((s) => ({ semantic: { ...s.semantic, error: String(e) } }));
+        if (get().semantic === pending) set({ semantic: { ...pending, error: String(e) } });
       }
     },
 
@@ -3579,9 +3828,12 @@ export const useStore = create<Store>((set, get) => {
 
     loadCachedSemanticReport: async () => {
       const meta = activeMeta();
-      if (!meta || get().semantic.report !== null || get().semantic.scanJobId != null) return;
+      const semantic = get().semantic;
+      if (!meta || semantic !== initialSemantic) return;
       const report = await api.getSemanticReport(meta.id).catch(() => null);
-      if (report) set((s) => ({ semantic: { ...s.semantic, report } }));
+      if (report && get().activeId === meta.id && get().semantic === semantic) {
+        set({ semantic: { ...semantic, report } });
+      }
     },
 
     applySemanticFilter: async (column, semantic, keepValid, expectedRevision) => {
@@ -3629,21 +3881,15 @@ export const useStore = create<Store>((set, get) => {
     startCrossvalScan: async (rules) => {
       const meta = activeMeta();
       if (!meta || get().crossval.scanJobId != null) return;
+      const pending = { ...initialCrossVal, rules };
+      set({ crossval: pending });
       try {
         const jobId = await api.startCrossvalScan(meta.id, rules, meta.revision);
-        set((s) => ({
-          crossval: {
-            ...s.crossval,
-            scanJobId: jobId,
-            processed: 0,
-            total: null,
-            rules,
-            error: null,
-          },
-        }));
+        if (get().crossval !== pending) return;
+        set({ crossval: { ...pending, scanJobId: jobId } });
         consumeEarlyFinish(jobId);
       } catch (e) {
-        set((s) => ({ crossval: { ...s.crossval, error: String(e) } }));
+        if (get().crossval === pending) set({ crossval: { ...pending, error: String(e) } });
       }
     },
 
@@ -3656,11 +3902,12 @@ export const useStore = create<Store>((set, get) => {
 
     loadCachedCrossvalReport: async () => {
       const meta = activeMeta();
-      if (!meta || get().crossval.report !== null || get().crossval.scanJobId != null) return;
+      const crossval = get().crossval;
+      if (!meta || crossval.report || crossval.rules || crossval.scanJobId != null) return;
       const cached = await api.getCrossvalReport(meta.id).catch(() => null);
-      if (cached) {
+      if (cached && get().activeId === meta.id && get().crossval === crossval) {
         const [rules, report] = cached;
-        set((s) => ({ crossval: { ...s.crossval, rules, report } }));
+        set({ crossval: { ...crossval, rules, report } });
       }
     },
 
@@ -3735,14 +3982,16 @@ export const useStore = create<Store>((set, get) => {
     startPiiScan: async (spec) => {
       const meta = activeMeta();
       if (!meta || get().pii.scanJobId != null) return;
+      // Detector indexes in a report only refer to the scan that produced it.
+      const pending = { ...initialPii, spec };
+      set({ pii: pending });
       try {
         const jobId = await api.startPiiScan(meta.id, spec, meta.revision);
-        set((s) => ({
-          pii: { ...s.pii, scanJobId: jobId, processed: 0, total: null, spec, error: null },
-        }));
+        if (get().pii !== pending) return;
+        set({ pii: { ...pending, scanJobId: jobId } });
         consumeEarlyFinish(jobId);
       } catch (e) {
-        set((s) => ({ pii: { ...s.pii, error: String(e) } }));
+        if (get().pii === pending) set({ pii: { ...pending, error: String(e) } });
       }
     },
 
@@ -3759,7 +4008,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const meta = await api.startFollow(path);
         set((s) => ({
-          ...switchPatch(s, meta.id),
+          ...switchOnOpen(s, meta.id),
           tabs: [...s.tabs, meta],
           followState: {
             ...s.followState,
@@ -3783,61 +4032,63 @@ export const useStore = create<Store>((set, get) => {
       const paused = !current.paused;
       try {
         await api.setFollowPaused(docId, paused);
-        set((s) => ({
-          followState: { ...s.followState, [docId]: { ...current, paused } },
-        }));
+        const { followState } = get();
+        const latest = followState[docId];
+        if (!latest) return;
+        set({ followState: { ...followState, [docId]: { ...latest, paused } } });
       } catch (e) {
-        set({ error: String(e) });
+        if (get().followState[docId]) set({ error: String(e) });
       }
     },
 
     stopFollowing: async (docId) => {
+      const source = get().tabs.find((tab) => tab.id === docId);
+      if (!source || !get().followState[docId]) return;
       try {
         await api.stopFollow(docId);
+        if (!get().followState[docId]) return;
+        // Stop may detach the snapshot from its path. Keep the retry control
+        // until the backend confirms the snapshot's actual metadata.
+        const updated = await api.getMeta(docId);
+        if (!get().followState[docId]) return;
+        if (updated.follow) throw new Error("The document is still being followed.");
+        reloadDoc(updated, source);
         set((s) => {
           const next = { ...s.followState };
           delete next[docId];
           return { followState: next };
         });
-        await get().refreshActiveDoc();
       } catch (e) {
-        set({ error: String(e) });
+        if (get().followState[docId]) set({ error: String(e) });
       }
     },
 
     handleFollowUpdate: (update) => {
-      const current = get().followState[update.docId];
-      set((s) => ({
-        followState: {
-          ...s.followState,
-          [update.docId]: {
-            baselineRows: current?.baselineRows ?? 0,
-            newRows: (current?.newRows ?? 0) + update.newRows,
-            paused: current?.paused ?? false,
-            alert: current?.alert ?? null,
-          },
-        },
-      }));
-      if (get().activeId === update.docId) {
-        void get().refreshActiveDoc();
-      } else {
-        // Background tab: patch its metadata from the event so switching
-        // back shows the appended rows immediately (row counts + revision;
-        // the grid refetches on activation via the doc change). While a
-        // filter is active, the visible count is refreshed on activation.
-        set((s) => ({
-          tabs: s.tabs.map((t) =>
-            t.id === update.docId
-              ? {
-                  ...t,
-                  totalRowCount: update.totalRows,
-                  rowCount: t.filtered ? t.rowCount : update.totalRows,
-                  revision: update.revision,
-                }
-              : t,
-          ),
-        }));
+      const { docId, totalRows, revision } = update;
+      const { tabs, followState, activeId } = get();
+      const current = followState[docId];
+      const source = tabs.find((tab) => tab.id === docId);
+      if (!current || !source?.follow) return;
+      // Appends only grow the document. A cumulative count tolerates dropped,
+      // reordered and duplicate events without ever counting a row twice.
+      const newRows = totalRows - current.baselineRows;
+      if (newRows <= current.newRows) return;
+      set({ followState: { ...followState, [docId]: { ...current, newRows } } });
+      if (revision <= source.revision) return;
+      if (activeId !== docId && !source.filtered && revision === source.revision + 1) {
+        reloadDoc({ ...source, totalRowCount: totalRows, rowCount: totalRows, revision }, source);
+        return;
       }
+      // Only the backend knows how many appended rows a live filter shows.
+      void api
+        .getMeta(docId)
+        .then((updated) => {
+          if (get().followState[docId]?.newRows !== newRows || !updated.follow) return;
+          reloadDoc(updated, source);
+        })
+        .catch((e) => {
+          if (get().followState[docId]?.newRows === newRows) set({ error: String(e) });
+        });
     },
 
     handleFollowAlert: (alert) => {
@@ -3856,16 +4107,16 @@ export const useStore = create<Store>((set, get) => {
     setRecoverySessions: (sessions) => set({ recoverySessions: sessions }),
 
     adoptRecoveredDoc: (meta) =>
-      set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] })),
+      set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] })),
 
     setRecoveryEnabled: async (enabled) => {
       const settings: AppSettings = {
         ...(get().settings ?? { version: 1, profiles: [] }),
         recoveryEnabled: enabled,
       };
-      set({ settings });
       try {
         await api.setSettings(settings);
+        set({ settings });
       } catch (e) {
         set({ error: String(e) });
       }
@@ -3873,9 +4124,10 @@ export const useStore = create<Store>((set, get) => {
 
     loadCachedPiiReport: async () => {
       const meta = activeMeta();
-      if (!meta || get().pii.report !== null || get().pii.scanJobId != null) return;
+      const pii = get().pii;
+      if (!meta || pii.report || pii.spec || pii.scanJobId != null) return;
       const cached = await api.getPiiReport(meta.id).catch(() => null);
-      if (cached) {
+      if (cached && get().activeId === meta.id && get().pii === pii) {
         const [spec, report] = cached;
         set((s) => ({ pii: { ...s.pii, spec, report } }));
       }
@@ -3886,25 +4138,16 @@ export const useStore = create<Store>((set, get) => {
     startOutlierScan: async (spec) => {
       const meta = activeMeta();
       if (!meta || get().outlier.scanJobId != null) return;
+      // Immediately retire the previous report, including during job startup.
+      const pending = { ...initialOutlier, spec };
+      set({ outlier: pending });
       try {
         const jobId = await api.startOutlierScan(meta.id, spec, meta.revision);
-        set((s) => ({
-          outlier: {
-            ...s.outlier,
-            scanJobId: jobId,
-            processed: 0,
-            total: null,
-            spec,
-            // The old report pairs with the PREVIOUS spec; if this scan
-            // fails or is cancelled, actions must not re-enable against a
-            // report whose rows the new spec never selected.
-            report: null,
-            error: null,
-          },
-        }));
+        if (get().outlier !== pending) return;
+        set({ outlier: { ...pending, scanJobId: jobId } });
         consumeEarlyFinish(jobId);
       } catch (e) {
-        set((s) => ({ outlier: { ...s.outlier, error: String(e) } }));
+        if (get().outlier === pending) set({ outlier: { ...pending, error: String(e) } });
       }
     },
 
@@ -3917,9 +4160,10 @@ export const useStore = create<Store>((set, get) => {
 
     loadCachedOutlierReport: async () => {
       const meta = activeMeta();
-      if (!meta || get().outlier.report !== null || get().outlier.scanJobId != null) return;
+      const outlier = get().outlier;
+      if (!meta || outlier.report || outlier.spec || outlier.scanJobId != null) return;
       const cached = await api.getOutlierReport(meta.id).catch(() => null);
-      if (cached) {
+      if (cached && get().activeId === meta.id && get().outlier === outlier) {
         const [spec, report] = cached;
         set((s) => ({ outlier: { ...s.outlier, spec, report } }));
       }
@@ -3931,10 +4175,11 @@ export const useStore = create<Store>((set, get) => {
       if (!meta || !spec || !report) return false;
       try {
         const updated = await api.applyOutlierFilter(meta.id, spec, report.revision);
-        reloadDoc(updated);
-        return true;
+        return reloadDoc(updated, meta);
       } catch (e) {
-        set((s) => ({ outlier: { ...s.outlier, error: String(e) } }));
+        if (get().activeId === meta.id && get().outlier.report === report) {
+          set((s) => ({ outlier: { ...s.outlier, error: String(e) } }));
+        } else set({ error: String(e) });
         return false;
       }
     },
@@ -4318,7 +4563,9 @@ export const useStore = create<Store>((set, get) => {
         // Guarded by the metadata revision the current view was taken at; a
         // documentation edit never dirties the document or moves `revision`.
         const next = await api.setDictionaryField(meta.id, field, view.dictionaryRevision);
-        if (get().activeId === meta.id) set({ dictionaryView: next });
+        // Sensitivity flags are part of the PII report but dictionary edits
+        // do not advance the document revision used to check its freshness.
+        if (get().activeId === meta.id) set({ dictionaryView: next, pii: { ...initialPii } });
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4332,7 +4579,7 @@ export const useStore = create<Store>((set, get) => {
       if (!meta || !view) return false;
       try {
         const next = await api.removeDictionaryField(meta.id, columnId, view.dictionaryRevision);
-        if (get().activeId === meta.id) set({ dictionaryView: next });
+        if (get().activeId === meta.id) set({ dictionaryView: next, pii: { ...initialPii } });
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4411,7 +4658,9 @@ export const useStore = create<Store>((set, get) => {
           resolution,
           expectedDictionaryRevision,
         );
-        if (get().activeId === meta.id) set({ dictionaryView: outcome.view });
+        if (get().activeId === meta.id) {
+          set({ dictionaryView: outcome.view, pii: { ...initialPii } });
+        }
         return outcome;
       } catch (e) {
         set({ error: String(e) });
@@ -4484,7 +4733,7 @@ export const useStore = create<Store>((set, get) => {
           rev = next.annotationsRevision;
         }
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4507,7 +4756,7 @@ export const useStore = create<Store>((set, get) => {
           view.annotationsRevision,
         );
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4529,7 +4778,7 @@ export const useStore = create<Store>((set, get) => {
           view.annotationsRevision,
         );
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4544,7 +4793,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const next = await api.annotationsDefineTag(meta.id, tag, view.annotationsRevision);
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4559,7 +4808,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const next = await api.annotationsRemoveTag(meta.id, name, view.annotationsRevision);
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4574,7 +4823,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const next = await api.annotationsRemoveRow(meta.id, handle, view.annotationsRevision);
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4589,7 +4838,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const next = await api.annotationsDiscardOrphans(meta.id, view.annotationsRevision);
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4604,7 +4853,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const next = await api.annotationsSetAuthor(meta.id, author, view.annotationsRevision);
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4619,7 +4868,7 @@ export const useStore = create<Store>((set, get) => {
       try {
         const next = await api.annotationsSetKeySpec(meta.id, keySpec, view.annotationsRevision);
         if (get().activeId === meta.id) set({ annotationsView: next });
-        persistAnnotationSidecar(meta.id, meta.path);
+        await persistAnnotationSidecar(meta.id, meta.path);
         return true;
       } catch (e) {
         set({ error: String(e) });
@@ -4651,13 +4900,19 @@ export const useStore = create<Store>((set, get) => {
       }
     },
 
-    applyTagToColumn: async (tag, target) => {
+    applyTagToColumn: async (preview, target) => {
       const meta = activeMeta();
       if (!meta) return false;
       try {
         // One undoable document op; the notes themselves are untouched. The
         // grid reload re-resolves the annotations against the new structure.
-        const updated = await api.applyTagToColumn(meta.id, tag, target, meta.revision);
+        const updated = await api.applyTagToColumn(
+          meta.id,
+          preview.tag,
+          target,
+          preview.revision,
+          preview.annotationsRevision,
+        );
         reloadDoc(updated);
         return true;
       } catch (e) {
@@ -4697,7 +4952,8 @@ export const useStore = create<Store>((set, get) => {
     // ----- compressed files (F17) --------------------------------------------
 
     startArchiveExtract: async (path, entry, allowLarge) => {
-      if (get().indexing) return;
+      if (get().indexing || startingOpen) return;
+      startingOpen = true;
       try {
         const started = await api.startArchiveExtract(path, entry, allowLarge);
         set({
@@ -4711,11 +4967,12 @@ export const useStore = create<Store>((set, get) => {
             archiveToken: started.token,
             archiveEntry: entry,
           },
-          error: null,
         });
         consumeEarlyFinish(started.jobId);
       } catch (e) {
         set({ error: String(e) });
+      } finally {
+        finishStartingOpen();
       }
     },
 
@@ -4724,9 +4981,6 @@ export const useStore = create<Store>((set, get) => {
       if (!pick) return;
       set({ archivePick: null });
       await get().startArchiveExtract(pick.path, entry, false);
-      // On success the extraction job now owns the open; if it failed to start,
-      // resume so a queued project open isn't stuck on the dismissed picker.
-      void pumpProjectOpen();
     },
 
     dismissArchivePick: () => {
@@ -4742,29 +4996,45 @@ export const useStore = create<Store>((set, get) => {
       await get().startArchiveExtract(confirm.path, confirm.entry, true);
     },
 
-    dismissArchiveLarge: () => set({ archiveLargeConfirm: null }),
-
-    refreshActiveDoc: async () => {
-      const id = get().activeId;
-      if (id == null) return;
-      try {
-        reloadDoc(await api.getMeta(id));
-      } catch (e) {
-        set({ error: String(e) });
-      }
+    dismissArchiveLarge: () => {
+      set({ archiveLargeConfirm: null });
+      void pumpProjectOpen();
     },
+
+    applyDocumentUpdate: (source, updated) => reloadDoc(updated, source),
 
     newDoc: async () => {
       try {
         const meta = await api.newDocument(50, 4);
-        set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] }));
+        set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] }));
       } catch (e) {
         set({ error: String(e) });
       }
     },
 
     closeTab: async (id) => {
-      await api.closeDocument(id).catch(() => undefined);
+      if (get().saving) {
+        set({ error: "Wait for the save to finish before closing a tab." });
+        return;
+      }
+      const pending = get().pendingCellEdits(id);
+      if (pending && !(await pending)) return;
+      const tab = get().tabs.find((t) => t.id === id);
+      if (!tab) return;
+      try {
+        if (hasUnsavedChanges(get(), tab)) {
+          const draft = recordForTab(get(), id)?.draft;
+          const ok = await ask(`Discard unsaved changes to “${tab.fileName}”?`, {
+            title: "Unsaved changes",
+            kind: "warning",
+          });
+          if (!ok || recordForTab(get(), id)?.draft !== draft) return;
+        }
+        await api.closeDocument(id, tab.revision);
+      } catch (e) {
+        set({ error: String(e) });
+        return;
+      }
       set((s) => {
         const tabs = s.tabs.filter((t) => t.id !== id);
         const closingActive = s.activeId === id;
@@ -4780,6 +5050,8 @@ export const useStore = create<Store>((set, get) => {
         delete uiStates[id];
         const diagnostics = { ...s.diagnostics };
         delete diagnostics[id];
+        const followState = { ...s.followState };
+        delete followState[id];
         const ignoredFingerprints = { ...s.ignoredFingerprints };
         delete ignoredFingerprints[id];
         // Only invalidate the grid cache when the active document actually
@@ -4788,8 +5060,16 @@ export const useStore = create<Store>((set, get) => {
           ...patch,
           tabs,
           activeId: nextActive,
+          closedPaths:
+            tab.path && !tab.archive
+              ? [tab.path, ...s.closedPaths.filter((p) => pathKey(p) !== pathKey(tab.path!))].slice(
+                  0,
+                  MAX_RECENT,
+                )
+              : s.closedPaths,
           uiStates,
           diagnostics,
+          followState,
           ignoredFingerprints,
           externalPrompt: s.externalPrompt?.docId === id ? null : s.externalPrompt,
           profileSuggestion: s.profileSuggestion?.docId === id ? null : s.profileSuggestion,
@@ -4798,38 +5078,62 @@ export const useStore = create<Store>((set, get) => {
       });
     },
 
-    setHeaderMode: (hasHeader) => {
-      // Promoting/demoting the header row re-interprets every column.
-      set({ summaries: null, summariesDocId: null });
-      return mutate((id) => api.setHeaderMode(id, hasHeader));
+    setHeaderMode: (hasHeader) => mutate((id) => api.setHeaderMode(id, hasHeader)),
+
+    // The dirty flag and revision only change when Rust replies. Keep a
+    // completion signal for Save and Close without swallowing caller errors.
+    trackEdit: (id, operation) => {
+      const done = operation.then(
+        () => true,
+        () => false,
+      );
+      cellEdits.set(done, id);
+      void done.then(() => cellEdits.delete(done));
+      return operation;
+    },
+
+    pendingCellEdits: (docId) => {
+      const pending = [...cellEdits].filter(([, id]) => docId == null || id === docId);
+      if (pending.length === 0) return;
+      return Promise.all(pending.map(([edit]) => edit)).then((ok) => ok.every(Boolean));
     },
 
     setCell: async (row, col, value) => {
       const id = get().activeId;
-      if (id == null) return;
+      if (id == null) return false;
       try {
-        const meta = await api.setCell(id, row, col, value);
+        const meta = await get().trackEdit(id, api.setCell(id, row, col, value));
         refreshMeta(meta);
+        return true;
       } catch (e) {
-        // F31 strict mode rejects an invalid edit server-side. An inline grid
-        // edit already wrote the value into the windowed cache optimistically;
-        // invalidate it so the true (unchanged) value repaints instead of the
-        // rejected one lingering. The error toast explains why.
+        // Repaint the original value if strict validation rejects an
+        // optimistic inline edit. Only the originating grid is affected.
         set({ error: String(e) });
-        get().invalidateGrid();
+        if (id === get().activeId) get().invalidateGrid();
+        return false;
       }
     },
-    pasteBlock: (row, col, block) => mutate((id) => api.paste(id, row, col, block)),
+    pasteBlock: async (row, col, block) => {
+      const meta = activeMeta();
+      if (!meta || meta.follow || meta.backing === "indexedReadOnly") return;
+      const layout = get().columnLayout;
+      const columns = layoutIsTrivial(layout)
+        ? undefined
+        : projectColumns(meta.columnIds, layout).physical;
+      // Propagate validation failures to the native clipboard operation so
+      // a save waiting on its initial read also observes the rejection.
+      const updated = await get().trackEdit(
+        meta.id,
+        api.paste(meta.id, row, col, block, columns, meta.revision),
+      );
+      reloadDoc(updated, meta);
+    },
     insertRows: (at, count) => mutate((id) => api.insertRows(id, at, count)),
     deleteRows: (indices) => mutate((id) => api.deleteRows(id, indices)),
     moveRow: (from, to) => mutate((id) => api.moveRow(id, from, to)),
     insertColumn: (at, name) => {
-      // Column identity shifts: invalidate summaries and keep the frozen
-      // boundary on the same logical columns (shift it right if we inserted
-      // within the frozen region).
+      // Keep the frozen boundary on the same logical columns.
       set((s) => ({
-        summaries: null,
-        summariesDocId: null,
         frozenColumnCount: at < s.frozenColumnCount ? s.frozenColumnCount + 1 : s.frozenColumnCount,
       }));
       return mutate((docId) => api.insertColumn(docId, at, name));
@@ -4838,8 +5142,6 @@ export const useStore = create<Store>((set, get) => {
       set((s) => {
         const removedBelow = indices.filter((c) => c < s.frozenColumnCount).length;
         return {
-          summaries: null,
-          summariesDocId: null,
           frozenColumnCount: Math.max(0, s.frozenColumnCount - removedBelow),
         };
       });
@@ -4852,115 +5154,153 @@ export const useStore = create<Store>((set, get) => {
 
     saveActive: async (saveAs, exportOptions) => {
       const id = get().activeId;
-      if (id == null) return;
-      set({ busy: true });
-      await saveDocById(id, saveAs, exportOptions);
-      set({ busy: false });
+      if (id == null || get().saving) return;
+      set({ busy: true, saving: "active" });
+      try {
+        await saveDocById(id, saveAs, exportOptions);
+      } finally {
+        set({ busy: false, saving: null });
+      }
     },
+
+    saveAllTabs: () => saveChangedTabs(),
 
     // ----- find / replace -------------------------------------------------
 
     setFindOpen: (open) =>
-      set((s) => ({ find: { ...s.find, open, matches: open ? s.find.matches : [] } })),
+      set((s) => ({
+        find: {
+          ...s.find,
+          open,
+          focusRequest: open ? (s.find.focusRequest ?? 0) + 1 : undefined,
+          reveal: undefined,
+          matches: open ? s.find.matches : [],
+          resultFor: open ? s.find.resultFor : undefined,
+        },
+      })),
 
-    updateFind: (patch) => set((s) => ({ find: { ...s.find, ...patch } })),
+    updateFind: (patch) =>
+      set((s) => {
+        const find = { ...s.find, ...patch };
+        if (
+          find.query !== s.find.query ||
+          find.regex !== s.find.regex ||
+          find.caseSensitive !== s.find.caseSensitive ||
+          find.wholeCell !== s.find.wholeCell ||
+          find.inSelection !== s.find.inSelection
+        ) {
+          find.matches = [];
+          find.resultFor = undefined;
+          find.reveal = undefined;
+          find.index = 0;
+        }
+        return { find };
+      }),
 
-    runFind: async () => {
-      const id = get().activeId;
-      const { find, selectionRect, tabs } = get();
-      if (id == null || find.query === "") {
-        set((s) => ({ find: { ...s.find, matches: [], index: 0 } }));
+    runFind: async (after) => {
+      const meta = activeMeta();
+      const { find } = get();
+      if (!meta || !find.query) {
+        set({ find: { ...find, matches: [], index: 0, resultFor: undefined } });
         return;
       }
-      const activeTab = tabs.find((t) => t.id === id);
-      const scope = findSelectionScope(find.inSelection, selectionRect);
-      if (scope.blocked) {
-        set({ error: FIND_SELECTION_BLOCKED });
-        return;
+      const { id } = meta;
+      const source = searchSource(meta, find);
+      const options = findOptions(find, source);
+      if (!options) return;
+      if (meta.backing === "indexedReadOnly") options.limit = INDEXED_FIND_LIMIT;
+      // Let a slow read finish. Only the query that is still current gets
+      // to start another scan for this document.
+      while (searches.has(id)) {
+        await searches.get(id)!.catch(() => undefined); // its caller reports the failure
+        if (!currentSearch(id, find, source)) return;
       }
-      const options: FindOptions = {
-        query: find.query,
-        regex: find.regex,
-        caseSensitive: find.caseSensitive,
-        wholeCell: find.wholeCell,
-        selection: scope.rect,
-        // Indexed documents can be enormous: cap the match list so a broad
-        // query cannot materialise millions of hits (F10).
-        limit: activeTab?.backing === "indexedReadOnly" ? INDEXED_FIND_LIMIT : undefined,
-      };
       try {
-        const matches = await api.find(id, options);
-        set((s) => ({ find: { ...s.find, matches, index: 0 } }));
+        const scan = api.find(id, options);
+        searches.set(id, scan);
+        const matches = await scan;
+        if (!currentSearch(id, find, source)) return;
+        // A background refresh (an edit or Follow update) must not move the
+        // viewport or change which cell the user is editing.
+        const refresh = !after && !!find.resultFor;
+        const anchor = after ?? matchAt(find.matches, find.index);
+        const index = anchor ? matchIndexFrom(matches, anchor, refresh ? "atOrAfter" : "after") : 0;
+        const reveal = refresh ? undefined : matchAt(matches, index);
+        set((s) => ({ find: { ...s.find, matches, index, resultFor: source, reveal } }));
       } catch (e) {
-        set({ error: String(e) });
+        if (currentSearch(id, find, source))
+          set({
+            error: String(e),
+            find: { ...get().find, matches: [], index: 0, resultFor: undefined },
+          });
+      } finally {
+        searches.delete(id);
       }
     },
 
     gotoMatch: (delta) =>
       set((s) => {
-        const n = s.find.matches.length;
-        if (n === 0) return {};
+        const n = matchCount(s.find.matches);
+        if (n === 0 || !currentFindMatches(s)) return s;
         const index = (s.find.index + delta + n) % n;
-        return { find: { ...s.find, index } };
+        return { find: { ...s.find, index, reveal: { ...matchAt(s.find.matches, index)! } } };
       }),
 
     replaceCurrent: async () => {
-      const id = get().activeId;
-      const { find, selectionRect } = get();
-      const match = find.matches[find.index];
-      if (id == null || !match) return;
+      const meta = activeMeta();
+      const { find } = get();
+      const match = matchAt(find.matches, find.index);
+      if (!meta || !match || !find.query) return;
+      const source = searchSource(meta, find);
+      const options = findOptions(find, source);
+      if (!options) return;
+      const rect = options.selection;
+      if (
+        !currentFindMatches(get()) ||
+        (rect &&
+          (match.row < rect.y ||
+            match.row >= rect.y + rect.height ||
+            (options.columns
+              ? !options.columns.includes(match.col)
+              : match.col < rect.x || match.col >= rect.x + rect.width)))
+      ) {
+        set({ find: { ...find, matches: [], index: 0, resultFor: undefined } });
+        return;
+      }
       try {
-        const win = await api.getRows(id, match.row, 1);
-        const current = win.rows[0]?.[match.col] ?? "";
-        const options: FindOptions = {
-          query: find.query,
-          regex: find.regex,
-          caseSensitive: find.caseSensitive,
-          wholeCell: find.wholeCell,
-        };
-        const next = applyReplace(current, options, find.replacement);
-        if (next !== current) {
-          const meta = await api.setCell(id, match.row, match.col, next);
-          reloadDoc(meta);
-        }
-        // Recompute matches and advance to the first one AFTER the replaced cell,
-        // so sequential Replace moves forward (and doesn't loop on a replacement
-        // that still matches the query).
-        const scope = findSelectionScope(find.inSelection, selectionRect);
-        const matches = await api.find(id, {
-          ...options,
-          selection: scope.blocked ? undefined : scope.rect,
-        });
-        let index = matches.findIndex(
-          (m) => m.row > match.row || (m.row === match.row && m.col > match.col),
+        // Replace just this hit. Its physical column is already known.
+        const cell = { x: match.col, y: match.row, width: 1, height: 1 };
+        const result = await get().trackEdit(
+          meta.id,
+          api.replaceAll(
+            meta.id,
+            { ...options, selection: cell, columns: undefined },
+            find.replacement,
+          ),
         );
-        if (index < 0) index = 0;
-        set((s) => ({ find: { ...s.find, matches, index: matches.length ? index : 0 } }));
+        if (result.replaced > 0) reloadDoc(result.meta);
+        if (currentSearch(meta.id, find, { ...source, revision: result.meta.revision }))
+          await get().runFind(match);
       } catch (e) {
         set({ error: String(e) });
       }
     },
 
     replaceAllMatches: async () => {
-      const id = get().activeId;
-      const { find, selectionRect } = get();
-      if (id == null || find.query === "") return;
-      const scope = findSelectionScope(find.inSelection, selectionRect);
-      if (scope.blocked) {
-        set({ error: FIND_SELECTION_BLOCKED });
-        return;
-      }
-      const options: FindOptions = {
-        query: find.query,
-        regex: find.regex,
-        caseSensitive: find.caseSensitive,
-        wholeCell: find.wholeCell,
-        selection: scope.rect,
-      };
+      const meta = activeMeta();
+      const { find } = get();
+      if (!meta || !find.query) return;
+      const source = searchSource(meta, find);
+      const options = findOptions(find, source);
+      if (!options) return;
       try {
-        const result = await api.replaceAll(id, options, find.replacement);
+        const result = await get().trackEdit(
+          meta.id,
+          api.replaceAll(meta.id, options, find.replacement),
+        );
         reloadDoc(result.meta);
-        set((s) => ({ find: { ...s.find, matches: [], index: 0 } }));
+        if (!currentSearch(meta.id, find, { ...source, revision: result.meta.revision })) return;
+        set((s) => ({ find: { ...s.find, matches: [], index: 0, resultFor: undefined } }));
       } catch (e) {
         set({ error: String(e) });
       }
@@ -5038,24 +5378,65 @@ export const useStore = create<Store>((set, get) => {
         record: { ...s.record, row, draft: {}, draftRevision: null },
       })),
 
-    setRecordDraftField: (col, value) =>
-      set((s) => ({
-        record: {
-          ...s.record,
-          draft: { ...s.record.draft, [col]: value },
-          // Pin the draft to the revision it began at, so a later refetch at a
-          // different revision can safely discard it (the row may have moved).
-          draftRevision: s.record.draftRevision ?? activeMeta()?.revision ?? null,
-        },
-      })),
+    setRecordDraftField: (col, value, original) =>
+      set((s) => {
+        const draft = { ...s.record.draft, [col]: value };
+        // During a pending commit, returning to the old value is a new edit.
+        if (value === original && s.activeId != null && !savingDrafts.has(s.activeId))
+          delete draft[col];
+        const draftRevision = Object.keys(draft).length
+          ? (s.record.draftRevision ?? activeMeta()?.revision ?? null)
+          : null;
+        return { record: { ...s.record, draft, draftRevision } };
+      }),
 
-    clearRecordDraft: () =>
-      set((s) => ({ record: { ...s.record, draft: {}, draftRevision: null } })),
+    clearRecordDraft: (docId, expected) => {
+      const s = get();
+      const id = docId ?? s.activeId;
+      if (id == null) return;
+      const current = recordForTab(s, id);
+      if (!current || (expected && current.draft !== expected)) return;
+      const record = { ...current, draft: {}, draftRevision: null };
+      if (id === s.activeId) set({ record });
+      else set({ uiStates: { ...s.uiStates, [id]: { ...s.uiStates[id], record } } });
+    },
 
-    saveRecordDraft: async (row, edits, expectedRevision) => {
-      const id = get().activeId;
+    saveRecordDraft: async (row, edits, expectedRevision, docId) => {
+      const id = docId ?? get().activeId;
       if (id == null) return "error";
+      if (savingDrafts.has(id)) {
+        set({ error: "A record is still being saved. Please wait for it to finish." });
+        return "error";
+      }
       if (edits.length === 0) return "noop";
+      const submitted = recordForTab(get(), id)?.draft;
+      if (!submitted) return "error";
+      savingDrafts.add(id);
+      // A tab switch snapshots the originating record into uiStates. The
+      // revision-checked SetCells write preserves the row mapping, so later
+      // keystrokes on this row can follow this save's revision only.
+      const settleSubmitted = (savedRevision?: number) => {
+        const { activeId, record, uiStates } = get();
+        const tab = uiStates[id];
+        const current = id === activeId ? record : tab?.record;
+        if (current?.row !== row) return;
+        let next: RecordUiState;
+        if (current.draft === submitted) {
+          next = { ...current, draft: {}, draftRevision: null };
+        } else if (savedRevision != null && current.draftRevision === expectedRevision) {
+          const draft = { ...current.draft };
+          for (const { col, value } of edits) {
+            if (draft[col] === value) delete draft[col];
+          }
+          next = {
+            ...current,
+            draft,
+            draftRevision: Object.keys(draft).length ? savedRevision : null,
+          };
+        } else return;
+        if (id === activeId) set({ record: next });
+        else set({ uiStates: { ...uiStates, [id]: { ...tab, record: next } } });
+      };
       try {
         // One batched, F31-validated, revision-guarded commit → exactly one undo
         // step for the whole record. A strict-invalid batch is rejected here
@@ -5063,20 +5444,20 @@ export const useStore = create<Store>((set, get) => {
         // a document that moved under the draft is rejected by the server-side
         // revision guard before any cell changes.
         const meta = await api.saveRecordDraft(id, row, edits, expectedRevision);
+        settleSubmitted(meta.revision);
         reloadDoc(meta);
-        set((s) => ({ record: { ...s.record, draft: {}, draftRevision: null } }));
         return "saved";
       } catch (e) {
-        // A stale revision means the row this draft was composed against may have
-        // remapped; discard the draft (the backend already refused to write it)
-        // and let the caller show the "document changed" notice. Other failures
-        // surface as an error.
+        // The form reports a remapped row and reloads it. File saves can
+        // target an inactive tab, so leave that draft for the user to review.
         if (String(e).includes("stale revision")) {
-          set((s) => ({ record: { ...s.record, draft: {}, draftRevision: null } }));
+          if (docId == null) settleSubmitted();
           return "stale";
         }
         set({ error: String(e) });
         return "error";
+      } finally {
+        savingDrafts.delete(id);
       }
     },
 
@@ -5095,9 +5476,9 @@ export const useStore = create<Store>((set, get) => {
         ...(get().settings ?? { version: 1, profiles: [] }),
         autoSaveRecordOnNavigate: enabled,
       };
-      set({ settings });
       try {
         await api.setSettings(settings);
+        set({ settings });
       } catch (e) {
         set({ error: String(e) });
       }
@@ -5150,11 +5531,15 @@ export const useStore = create<Store>((set, get) => {
       if (meta.filtered || meta.viewSorted) {
         try {
           const updated = await api.resetRowView(meta.id);
-          reloadDoc(updated);
+          if (!reloadDoc(updated, meta)) return;
         } catch (e) {
           set({ error: String(e) });
           return;
         }
+      }
+      // The grid can translate a physical target only once it is visible.
+      if (get().columnLayout?.hiddenColumnIds.includes(meta.columnIds[col])) {
+        get().setColumnHidden(col, false);
       }
       jumpNonce += 1;
       set({ jumpTarget: { row, col, nonce: jumpNonce } });
@@ -5163,8 +5548,8 @@ export const useStore = create<Store>((set, get) => {
     // ----- background-job events -------------------------------------------
 
     handleJobProgress: (progress) => {
-      // Archive extraction (F17) runs before any document exists, so its
-      // job carries no docId — route it by job id BEFORE the docId gate.
+      // Import, SQL and batch jobs may have no document. Require a document
+      // only for the save/export and diagnostics records that use its ID.
       if (
         progress.kind === "openIndexed" ||
         progress.kind === "convertEditable" ||
@@ -5184,10 +5569,9 @@ export const useStore = create<Store>((set, get) => {
         return;
       }
 
-      if (progress.docId == null) return;
       const docId = progress.docId;
 
-      if (progress.kind === "save" || progress.kind === "export") {
+      if (docId != null && (progress.kind === "save" || progress.kind === "export")) {
         set((s) => ({
           fileJobs: {
             ...s.fileJobs,
@@ -5381,10 +5765,7 @@ export const useStore = create<Store>((set, get) => {
         return;
       }
 
-      // The indexing-family branch (openIndexed / convertEditable / reindex /
-      // archiveExtract) is handled at the TOP of this handler, before the
-      // docId gate — extraction jobs have no document yet.
-      if (progress.kind !== "diagnostics") return;
+      if (progress.kind !== "diagnostics" || docId == null) return;
       // Only track the scan we started (guards against reused ids after e.g.
       // an app-side restart of the job system).
       if (get().diagnostics[docId]?.jobId !== progress.jobId) return;
@@ -5417,8 +5798,8 @@ export const useStore = create<Store>((set, get) => {
         const token = indexing.archiveToken;
         const path = indexing.path ?? "";
         const entry = indexing.archiveEntry ?? null;
-        set({ indexing: null });
         if (finished.status !== "done") {
+          set({ indexing: null });
           if (finished.status === "failed") {
             const message = finished.error ?? "extraction failed";
             if (message.includes("suspicious compression ratio")) {
@@ -5430,8 +5811,8 @@ export const useStore = create<Store>((set, get) => {
           }
           return;
         }
-        if (token == null) return;
         try {
+          if (token == null) return;
           // Same decision flow as a plain-file open, over the extracted file.
           const estimate = await api.pendingArchiveEstimate(token);
           if (estimate.needsDecision) {
@@ -5440,7 +5821,7 @@ export const useStore = create<Store>((set, get) => {
           }
           const started = await api.openArchiveDocument(token, "editable");
           const meta = await api.getMeta(started.docId);
-          set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] }));
+          set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] }));
           pushRecent(path);
           // F40: hydrate annotations from the extracted file's sidecar so a
           // later edit merges into any existing notes instead of overwriting
@@ -5448,6 +5829,8 @@ export const useStore = create<Store>((set, get) => {
           void get().hydrateAnnotationsFromSidecar(meta.id, meta.path);
         } catch (e) {
           set({ error: String(e) });
+        } finally {
+          set({ indexing: null });
         }
         return;
       }
@@ -5460,8 +5843,8 @@ export const useStore = create<Store>((set, get) => {
         const indexing = get().indexing;
         if (indexing?.jobId !== finished.jobId) return;
         const object = indexing.dbObject ?? "";
-        set({ indexing: null });
         if (finished.status !== "done") {
+          set({ indexing: null });
           if (finished.status === "failed") {
             const message = finished.error ?? "the database open failed";
             const browser = get().dbBrowser;
@@ -5479,9 +5862,11 @@ export const useStore = create<Store>((set, get) => {
         }
         try {
           const meta = await api.getMeta(indexing.docId);
-          set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] }));
+          set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] }));
         } catch (e) {
           set({ error: String(e) });
+        } finally {
+          set({ indexing: null });
         }
         return;
       }
@@ -5493,8 +5878,8 @@ export const useStore = create<Store>((set, get) => {
       ) {
         const indexing = get().indexing;
         if (indexing?.jobId !== finished.jobId) return;
-        set({ indexing: null });
         if (finished.status !== "done") {
+          set({ indexing: null });
           if (finished.status === "failed") {
             set({ error: finished.error ?? "indexing failed" });
           }
@@ -5503,7 +5888,7 @@ export const useStore = create<Store>((set, get) => {
         try {
           const meta = await api.getMeta(indexing.docId);
           if (finished.kind === "openIndexed") {
-            set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] }));
+            set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] }));
             if (indexing.path) pushRecent(indexing.path);
             // F40: hydrate annotations from the source's sidecar. Indexed
             // (F10) opens land here too; without this an annotation edit on a
@@ -5515,22 +5900,21 @@ export const useStore = create<Store>((set, get) => {
             // F12: restore the matching profile's last-selected view (works
             // on indexed documents — layout, filter and view sort are all
             // non-destructive).
-            void restoreLastViewFor(meta).catch(() => undefined);
+            await restoreLastViewFor(meta);
           } else {
             // Conversion / re-index changed the document in place.
             reloadDoc(meta);
             if (finished.kind === "reindex" && get().activeId === meta.id) {
-              // Reload replaced the contents; derived state (find matches,
-              // cached summaries) points at rows that may be gone.
+              // Matches may point at rows the reload removed.
               set((s) => ({
-                find: { ...s.find, matches: [], index: 0 },
-                summaries: null,
-                summariesDocId: null,
+                find: { ...s.find, matches: [], index: 0, resultFor: undefined },
               }));
             }
           }
         } catch (e) {
           set({ error: String(e) });
+        } finally {
+          set({ indexing: null });
         }
         return;
       }
@@ -5557,10 +5941,19 @@ export const useStore = create<Store>((set, get) => {
       if (finished.kind === "semantic") {
         if (get().semantic.scanJobId !== finished.jobId) return;
         if (finished.status === "done") {
-          const report = finished.docId
-            ? await api.getSemanticReport(finished.docId).catch(() => null)
-            : null;
-          set((s) => ({ semantic: { ...s.semantic, scanJobId: null, report, error: null } }));
+          const report =
+            finished.docId != null
+              ? await api.getSemanticReport(finished.docId).catch(() => null)
+              : null;
+          if (get().semantic.scanJobId !== finished.jobId) return;
+          set((s) => ({
+            semantic: {
+              ...s.semantic,
+              scanJobId: null,
+              report,
+              error: report ? null : "Could not load the semantic report. Scan again.",
+            },
+          }));
         } else {
           set((s) => ({
             semantic: {
@@ -5576,16 +5969,18 @@ export const useStore = create<Store>((set, get) => {
       if (finished.kind === "crossval") {
         if (get().crossval.scanJobId !== finished.jobId) return;
         if (finished.status === "done") {
-          const cached = finished.docId
-            ? await api.getCrossvalReport(finished.docId).catch(() => null)
-            : null;
+          const cached =
+            finished.docId != null
+              ? await api.getCrossvalReport(finished.docId).catch(() => null)
+              : null;
+          if (get().crossval.scanJobId !== finished.jobId) return;
           set((s) => ({
             crossval: {
               ...s.crossval,
               scanJobId: null,
               rules: cached ? cached[0] : s.crossval.rules,
               report: cached ? cached[1] : null,
-              error: null,
+              error: cached ? null : "Could not load the validation report. Scan again.",
             },
           }));
         } else {
@@ -5603,16 +5998,18 @@ export const useStore = create<Store>((set, get) => {
       if (finished.kind === "pii") {
         if (get().pii.scanJobId !== finished.jobId) return;
         if (finished.status === "done") {
-          const cached = finished.docId
-            ? await api.getPiiReport(finished.docId).catch(() => null)
-            : null;
+          const cached =
+            finished.docId != null
+              ? await api.getPiiReport(finished.docId).catch(() => null)
+              : null;
+          if (get().pii.scanJobId !== finished.jobId) return;
           set((s) => ({
             pii: {
               ...s.pii,
               scanJobId: null,
               spec: cached ? cached[0] : s.pii.spec,
               report: cached ? cached[1] : null,
-              error: null,
+              error: cached ? null : "Could not load the personal data report. Scan again.",
             },
           }));
         } else {
@@ -5631,8 +6028,14 @@ export const useStore = create<Store>((set, get) => {
         const batch = get().batch;
         if (batch?.jobId !== finished.jobId) return;
         if (finished.status === "done") {
-          const report = await api.getBatchReport(batch.jobId).catch(() => null);
-          set({ batch: { ...batch, report, error: null } });
+          try {
+            const report = await api.getBatchReport(batch.jobId);
+            if (!report) throw new Error("The batch finished but its report is unavailable.");
+            if (get().batch?.jobId === batch.jobId)
+              set({ batch: { ...batch, report, error: null } });
+          } catch (e) {
+            if (get().batch?.jobId === batch.jobId) set({ batch: { ...batch, error: String(e) } });
+          }
         } else {
           set({
             batch: {
@@ -5648,8 +6051,8 @@ export const useStore = create<Store>((set, get) => {
       if (finished.kind === "derive") {
         const derive = get().derive;
         if (derive?.jobId !== finished.jobId) return;
-        set({ derive: null });
         if (finished.status !== "done") {
+          set({ derive: null });
           if (finished.status === "failed") {
             // F36: surface a materialize failure inside the workspace (which
             // stays open) rather than only as a global toast.
@@ -5657,7 +6060,7 @@ export const useStore = create<Store>((set, get) => {
               const ws = get().sqlWorkspace;
               set({ sqlWorkspace: { ...ws, error: finished.error ?? "materialize failed" } });
             } else {
-              set({ deriveError: finished.error ?? "the operation failed" });
+              reportDeriveError(derive.kind, finished.error ?? "the operation failed");
             }
           }
           return;
@@ -5665,7 +6068,7 @@ export const useStore = create<Store>((set, get) => {
         try {
           // The job registered the NEW document; add its tab and focus it.
           const meta = await api.getMeta(derive.docId);
-          set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] }));
+          set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] }));
           // F33/F34: a successful JSON/Excel import closes its dialog (the
           // document is now open); a failure above leaves it open to show why.
           if (derive.kind === "jsonImport") set({ jsonImport: null });
@@ -5683,7 +6086,9 @@ export const useStore = create<Store>((set, get) => {
             });
           }
         } catch (e) {
-          set({ deriveError: String(e) });
+          reportDeriveError(derive.kind, String(e));
+        } finally {
+          set({ derive: null });
         }
         return;
       }
@@ -5695,9 +6100,19 @@ export const useStore = create<Store>((set, get) => {
         if (dbExport?.jobId !== finished.jobId) return;
         if (finished.status === "done") {
           const result = await api.dbExportReport(finished.jobId).catch(() => null);
-          set((s) =>
-            s.dbExport ? { dbExport: { ...s.dbExport, jobId: null, result, error: null } } : {},
-          );
+          const current = get().dbExport;
+          if (current?.jobId !== finished.jobId) return;
+          set({
+            dbExport: {
+              ...current,
+              jobId: null,
+              result,
+              preview: result ? current.preview : null,
+              error: result
+                ? null
+                : "The database write completed but its report is unavailable. Check the table before exporting again.",
+            },
+          });
         } else {
           set((s) =>
             s.dbExport
@@ -5732,7 +6147,7 @@ export const useStore = create<Store>((set, get) => {
         if (sample.destination === "derivedDocuments" && sample.docIds.length > 0) {
           try {
             const metas = await Promise.all(sample.docIds.map((id) => api.getMeta(id)));
-            set((s) => ({ ...switchPatch(s, metas[0].id), tabs: [...s.tabs, ...metas] }));
+            set((s) => ({ ...switchOnOpen(s, metas[0].id), tabs: [...s.tabs, ...metas] }));
           } catch (e) {
             set({ sampleError: String(e) });
           }
@@ -5743,16 +6158,18 @@ export const useStore = create<Store>((set, get) => {
       if (finished.kind === "outlier") {
         if (get().outlier.scanJobId !== finished.jobId) return;
         if (finished.status === "done") {
-          const cached = finished.docId
-            ? await api.getOutlierReport(finished.docId).catch(() => null)
-            : null;
+          const cached =
+            finished.docId != null
+              ? await api.getOutlierReport(finished.docId).catch(() => null)
+              : null;
+          if (get().outlier.scanJobId !== finished.jobId) return;
           set((s) => ({
             outlier: {
               ...s.outlier,
               scanJobId: null,
               spec: cached ? cached[0] : s.outlier.spec,
               report: cached ? cached[1] : null,
-              error: null,
+              error: cached ? null : "Could not load the outlier report. Scan again.",
             },
           }));
         } else {
@@ -5777,10 +6194,19 @@ export const useStore = create<Store>((set, get) => {
             set((s) => ({ cluster: { ...s.cluster, scanJobId: null } }));
             return;
           }
-          const report = finished.docId
-            ? await api.getClusterReport(finished.docId).catch(() => null)
-            : null;
-          set((s) => ({ cluster: { ...s.cluster, scanJobId: null, report, error: null } }));
+          const report =
+            finished.docId != null
+              ? await api.getClusterReport(finished.docId).catch(() => null)
+              : null;
+          if (get().cluster.scanJobId !== finished.jobId) return;
+          set((s) => ({
+            cluster: {
+              ...s.cluster,
+              scanJobId: null,
+              report,
+              error: report ? null : "Could not load the cluster report. Scan again.",
+            },
+          }));
         } else {
           set((s) => ({
             cluster: {
@@ -5797,10 +6223,19 @@ export const useStore = create<Store>((set, get) => {
         // Only the SCAN job feeds the report; apply jobs resolve via waiters.
         if (get().dedup.scanJobId !== finished.jobId) return;
         if (finished.status === "done") {
-          const report = finished.docId
-            ? await api.getDuplicateReport(finished.docId).catch(() => null)
-            : null;
-          set((s) => ({ dedup: { ...s.dedup, scanJobId: null, report, error: null } }));
+          const report =
+            finished.docId != null
+              ? await api.getDuplicateReport(finished.docId).catch(() => null)
+              : null;
+          if (get().dedup.scanJobId !== finished.jobId) return;
+          set((s) => ({
+            dedup: {
+              ...s.dedup,
+              scanJobId: null,
+              report,
+              error: report ? null : "Could not load the duplicate report. Scan again.",
+            },
+          }));
         } else {
           set((s) => ({
             dedup: {
@@ -5872,17 +6307,16 @@ export const useStore = create<Store>((set, get) => {
       const meta = activeMeta();
       const { reopen } = get();
       if (!meta || !reopen.open) return;
-      const requested = reopen.options;
-      set((s) => ({ reopen: { ...s.reopen, loading: true, error: null } }));
+      const pending = { ...reopen, preview: null, loading: true, error: null };
+      set({ reopen: pending });
       try {
-        const preview = await api.previewReparse(meta.id, requested, 100);
-        // Discard if the options changed while this preview was in flight.
-        if (get().reopen.options === requested) {
-          set((s) => ({ reopen: { ...s.reopen, preview, loading: false } }));
+        const preview = await api.previewReparse(meta.id, pending.options, 100);
+        if (get().reopen === pending) {
+          set({ reopen: { ...pending, preview, loading: false } });
         }
       } catch (e) {
-        if (get().reopen.options === requested) {
-          set((s) => ({ reopen: { ...s.reopen, error: String(e), loading: false } }));
+        if (get().reopen === pending) {
+          set({ reopen: { ...pending, error: String(e), loading: false } });
         }
       }
     },
@@ -5891,38 +6325,43 @@ export const useStore = create<Store>((set, get) => {
       const meta = activeMeta();
       const { reopen } = get();
       const preview = reopen.preview;
-      if (!meta || !preview) return;
+      if (!meta || !preview || reopen.loading || reopen.error) return;
 
       // A dirty document must be saved (or explicitly discarded) first.
       let expectedRevision = preview.expectedRevision;
-      if (meta.dirty && !discard) {
+      const originalDraft = get().record.draft;
+      if (hasUnsavedChanges(get(), meta) && !discard) {
         const saved = await saveDocById(meta.id, false);
         if (!saved) return; // save cancelled or failed: abort, keep the dialog
+        if (get().reopen !== reopen || get().activeId !== meta.id) return;
         // The save just wrote the CURRENT document, so the preview (parsed
         // from the pre-save bytes) may no longer describe what a reparse
         // loads. Re-parse the fresh bytes and apply against that instead.
         await get().refreshReopenPreview();
+        if (get().reopen.options !== reopen.options || get().activeId !== meta.id) return;
         const fresh = get().reopen.preview;
         if (!fresh) return; // refresh failed; its error is already showing
         expectedRevision = fresh.expectedRevision;
       }
 
+      const applying = get().reopen;
       try {
         // Saving does not bump the revision, so the (possibly refreshed)
         // preview stays valid here.
         const updated = await api.applyReparse(meta.id, reopen.options, expectedRevision);
-        reloadDoc(updated);
+        reloadDoc(updated, meta);
+        if (discard) get().clearRecordDraft(meta.id, originalDraft);
+        if (get().reopen !== applying) return;
         set({
           reopen: initialReopen,
           // The reopened document has fresh contents; stale matches would
           // point at cells that may no longer exist.
-          find: { ...get().find, matches: [], index: 0 },
-          summaries: null,
-          summariesDocId: null,
+          find: { ...get().find, matches: [], index: 0, resultFor: undefined },
         });
       } catch (e) {
         // Most likely a stale revision (an edit raced the dialog): surface it
         // and refresh the preview so the next confirm can succeed.
+        if (get().reopen !== applying) return;
         set((s) => ({ reopen: { ...s.reopen, error: String(e) } }));
         void get().refreshReopenPreview();
       }
@@ -5937,7 +6376,7 @@ export const useStore = create<Store>((set, get) => {
       // reindex refreshes the fingerprint only when it finishes.
       if (externalPrompt || reopen.open || quitPromptOpen || indexing) return;
       for (const tab of tabs) {
-        if (!tab.path) continue;
+        if (!tab.path || tab.follow) continue;
         try {
           const change = await api.checkExternalChange(tab.id);
           if (!change.changed) continue;
@@ -5959,6 +6398,10 @@ export const useStore = create<Store>((set, get) => {
 
       switch (action) {
         case "reload": {
+          if (hasUnsavedChanges(get(), meta)) {
+            set({ externalPrompt: prompt });
+            return;
+          }
           try {
             if (meta.backing === "indexedReadOnly") {
               // Indexed documents reload by re-scanning the file (job-based);
@@ -5986,14 +6429,12 @@ export const useStore = create<Store>((set, get) => {
               meta.id,
               currentOpenOptions(meta),
               meta.revision,
+              true,
             );
             reloadDoc(updated);
-            // The disk contents replaced the document: derived state (find
-            // matches, cached summaries) points at rows that may be gone.
+            // Matches may point at rows the reload removed.
             set((s) => ({
-              find: { ...s.find, matches: [], index: 0 },
-              summaries: null,
-              summariesDocId: null,
+              find: { ...s.find, matches: [], index: 0, resultFor: undefined },
             }));
           } catch (e) {
             set({ error: String(e) });
@@ -6027,7 +6468,7 @@ export const useStore = create<Store>((set, get) => {
             }));
             try {
               const opened = await api.openFile(meta.path);
-              set((s) => ({ tabs: [...s.tabs, opened], activeId: opened.id }));
+              set((s) => ({ ...switchOnOpen(s, opened.id), tabs: [...s.tabs, opened] }));
             } catch (e) {
               set({ error: String(e) });
             }
@@ -6041,25 +6482,27 @@ export const useStore = create<Store>((set, get) => {
 
     // ----- quit flow (F02) ----------------------------------------------------
 
-    setQuitPromptOpen: (open) => set({ quitPromptOpen: open }),
+    setQuitPromptOpen: (open) => {
+      if (!open) quitAttempt++;
+      set({ quitPromptOpen: open });
+    },
 
     confirmQuit: async (mode) => {
+      if (get().saving) return;
+      // Cancel can dismiss and reopen this dialog during an asynchronous
+      // save. An older attempt can finish writing but must never quit.
+      const attempt = ++quitAttempt;
       if (mode === "save") {
-        const dirty = get().tabs.filter((t) => t.dirty);
-        for (const tab of dirty) {
-          const saved = await saveDocById(tab.id, false);
-          if (!saved) {
-            // Abort quitting: a save failed or was cancelled.
-            set({
-              quitPromptOpen: false,
-              error: `Quit cancelled — “${tab.fileName}” was not saved.`,
-            });
-            return;
-          }
+        const ready = await saveChangedTabs(attempt);
+        if (attempt !== quitAttempt) return;
+        if (!ready) {
+          set({ quitPromptOpen: false });
+          return;
         }
         // Persist the project too, so a dirty workspace isn't lost on quit.
         if (get().isProjectDirty()) {
           const saved = await get().projectSave(false);
+          if (attempt !== quitAttempt) return;
           if (!saved) {
             set({
               quitPromptOpen: false,
@@ -6067,6 +6510,18 @@ export const useStore = create<Store>((set, get) => {
             });
             return;
           }
+        }
+        if (
+          get().tabs.some((tab) => hasUnsavedChanges(get(), tab)) ||
+          get().isProjectDirty() ||
+          hasOpenEditor(get()) ||
+          cellEdits.size
+        ) {
+          set({
+            quitPromptOpen: false,
+            error: "Quit cancelled — there are newer unsaved changes.",
+          });
+          return;
         }
       }
       set({ quitPromptOpen: false });
@@ -6158,6 +6613,8 @@ export const useStore = create<Store>((set, get) => {
       const project = get().project;
       if (!project) return false;
       try {
+        const baseline = currentProjectSnapshot();
+        const capturedEdits = annotationEdits;
         await captureProjectSections();
         let meta: ProjectMeta;
         if (saveAs || !project.path) {
@@ -6172,8 +6629,8 @@ export const useStore = create<Store>((set, get) => {
         }
         set({
           project: meta,
-          projectBaseline: currentProjectSnapshot(),
-          projectAnnotationsDirty: false,
+          projectBaseline: baseline,
+          projectAnnotationsDirty: annotationEdits !== capturedEdits,
         });
         return true;
       } catch (e) {
@@ -6224,7 +6681,12 @@ export const useStore = create<Store>((set, get) => {
       const prompt = get().encodingIssues;
       set({ encodingIssues: null });
       if (!prompt || retryEncoding === null) return;
-      const options: ExportOptions = { ...prompt.options, encoding: retryEncoding };
+      const options: ExportOptions = {
+        ...prompt.options,
+        encoding: retryEncoding,
+        // A UTF-16 retry needs a byte-order mark for automatic detection.
+        bom: /^utf-?16/i.test(retryEncoding) || prompt.options.bom,
+      };
       const scope = prompt.action.type === "export" ? prompt.action.scope : undefined;
       // Re-run the gate for the new encoding (a no-op for Unicode targets).
       if (isLegacyEncoding(retryEncoding)) {
@@ -6245,10 +6707,18 @@ export const useStore = create<Store>((set, get) => {
         }
       }
       if (prompt.action.type === "save") {
-        await runSaveJob(prompt.docId, prompt.path, options);
+        await runSaveJob(prompt.docId, prompt.path, options, prompt.expectedRevision);
       } else {
         const { scope: s, split, writeManifest } = prompt.action;
-        await runExportJob(prompt.docId, prompt.path, options, s, split, writeManifest);
+        await runExportJob(
+          prompt.docId,
+          prompt.path,
+          options,
+          s,
+          split,
+          writeManifest,
+          prompt.expectedRevision,
+        );
       }
     },
 
@@ -6262,6 +6732,9 @@ export const useStore = create<Store>((set, get) => {
       const chosen = await saveFileDialog({
         defaultPath: meta.fileName,
         filters: FILE_FILTERS,
+      }).catch((e) => {
+        set({ error: String(e) });
+        return null;
       });
       if (!chosen) return;
 
@@ -6278,6 +6751,7 @@ export const useStore = create<Store>((set, get) => {
             set({
               encodingIssues: {
                 docId: meta.id,
+                expectedRevision: meta.revision,
                 path: chosen,
                 options,
                 compat,
@@ -6293,8 +6767,17 @@ export const useStore = create<Store>((set, get) => {
       }
 
       // Remember the options per document, to seed the next export dialog.
-      set({ lastExportOptions: options });
-      await runExportJob(meta.id, chosen, options, scope, split, writeManifest);
+      const { activeId, uiStates } = get();
+      if (activeId === meta.id) set({ lastExportOptions: options });
+      else if (uiStates[meta.id]) {
+        set({
+          uiStates: {
+            ...uiStates,
+            [meta.id]: { ...uiStates[meta.id], lastExportOptions: options },
+          },
+        });
+      }
+      await runExportJob(meta.id, chosen, options, scope, split, writeManifest, meta.revision);
     },
 
     // ----- JSON / JSON Lines interoperability (F33) -------------------------------
@@ -6321,29 +6804,29 @@ export const useStore = create<Store>((set, get) => {
       if (!st) return;
       // Supersede any in-flight scan: cancel it and reset progress.
       if (st.scanJobId != null) void api.cancelJob(st.scanJobId).catch(() => undefined);
-      set((s) =>
-        s.jsonImport
-          ? {
-              jsonImport: {
-                ...s.jsonImport,
-                scanJobId: null,
-                scanProcessed: 0,
-                scanTotal: null,
-                scanError: null,
-              },
-            }
-          : {},
-      );
+      const pending = {
+        ...st,
+        scanJobId: null,
+        scanProcessed: 0,
+        scanTotal: null,
+        scanError: null,
+      };
+      set({ jsonImport: pending });
+      let jobId: number | null = null;
       try {
-        const jobId = await api.jsonImportPreview(st.path, options);
-        // The dialog may have closed while the invoke was in flight.
-        if (get().jsonImport?.path !== st.path) return;
-        set((s) => (s.jsonImport ? { jsonImport: { ...s.jsonImport, scanJobId: jobId } } : {}));
+        jobId = await api.jsonImportPreview(st.path, options);
+        if (get().jsonImport !== pending) {
+          await api.cancelJob(jobId).catch(() => undefined);
+          return;
+        }
+        set({ jsonImport: { ...pending, scanJobId: jobId } });
         const finished = await awaitJob(jobId);
         // A newer scan may have superseded this one.
         if (get().jsonImport?.scanJobId !== jobId) return;
         if (finished.status === "done") {
           const preview = await api.getJsonImportPreview(jobId);
+          if (get().jsonImport?.scanJobId !== jobId) return;
+          if (!preview) throw new Error("Could not load the JSON preview. Scan again.");
           set((s) =>
             s.jsonImport
               ? {
@@ -6374,12 +6857,9 @@ export const useStore = create<Store>((set, get) => {
           set((s) => (s.jsonImport ? { jsonImport: { ...s.jsonImport, scanJobId: null } } : {}));
         }
       } catch (e) {
-        if (get().jsonImport?.path !== st.path) return;
-        set((s) =>
-          s.jsonImport
-            ? { jsonImport: { ...s.jsonImport, scanJobId: null, scanError: String(e) } }
-            : {},
-        );
+        const current = get().jsonImport;
+        if (!current || (jobId == null ? current !== pending : current.scanJobId !== jobId)) return;
+        set({ jsonImport: { ...current, scanJobId: null, scanError: String(e) } });
       }
     },
 
@@ -6391,21 +6871,24 @@ export const useStore = create<Store>((set, get) => {
     applyJsonImport: async (options) => {
       const st = get().jsonImport;
       // One derive slot at a time (shared with append/join/group/reshape).
-      if (!st || get().derive) return;
+      if (!st || get().derive || startingOpen) return;
+      startingOpen = true;
       set({ deriveError: null });
       try {
         const started = await api.jsonImportApply(st.path, options);
         get().trackDerive(started.jobId, started.docId, "jsonImport");
         pushRecent(st.path);
       } catch (e) {
-        set({ deriveError: String(e) });
+        reportDeriveError("jsonImport", String(e));
+      } finally {
+        finishStartingOpen();
       }
     },
 
     dismissJsonImport: () => {
       const jobId = get().jsonImport?.scanJobId;
       if (jobId != null) void api.cancelJob(jobId).catch(() => undefined);
-      set({ jsonImport: null });
+      set({ jsonImport: null, deriveError: null });
       // The paused source was skipped; move a queued project open along.
       void pumpProjectOpen();
     },
@@ -6454,6 +6937,7 @@ export const useStore = create<Store>((set, get) => {
       // Releasing the session drops its pinned connection. Any table already
       // opened as a document keeps its OWN backing/connection, so this is safe.
       if (st) await api.dbClose(st.sessionId).catch(() => undefined);
+      void pumpProjectOpen();
     },
 
     selectDbObject: async (object) => {
@@ -6520,10 +7004,11 @@ export const useStore = create<Store>((set, get) => {
     openDbTable: async (object) => {
       const st = get().dbBrowser;
       if (!st) return;
-      if (get().indexing) {
+      if (get().indexing || startingOpen) {
         set({ dbBrowser: { ...st, actionError: "Another open is already in progress." } });
         return;
       }
+      startingOpen = true;
       set({ dbBrowser: { ...st, actionError: null } });
       try {
         const started = await api.startDbOpenTable(st.sessionId, object);
@@ -6541,17 +7026,21 @@ export const useStore = create<Store>((set, get) => {
         consumeEarlyFinish(started.jobId);
       } catch (e) {
         const cur = get().dbBrowser;
-        if (cur) set({ dbBrowser: { ...cur, actionError: String(e) } });
+        if (cur?.sessionId === st.sessionId) set({ dbBrowser: { ...cur, actionError: String(e) } });
+        else set({ error: String(e) });
+      } finally {
+        finishStartingOpen();
       }
     },
 
     importDbTable: async (object, force) => {
       const st = get().dbBrowser;
       if (!st) return;
-      if (get().indexing) {
+      if (get().indexing || startingOpen) {
         set({ dbBrowser: { ...st, actionError: "Another open is already in progress." } });
         return;
       }
+      startingOpen = true;
       set({ dbBrowser: { ...st, actionError: null, forceImport: null } });
       try {
         const started = await api.startDbImportTable(st.sessionId, object, force);
@@ -6569,7 +7058,10 @@ export const useStore = create<Store>((set, get) => {
         consumeEarlyFinish(started.jobId);
       } catch (e) {
         const cur = get().dbBrowser;
-        if (cur) set({ dbBrowser: { ...cur, actionError: String(e) } });
+        if (cur?.sessionId === st.sessionId) set({ dbBrowser: { ...cur, actionError: String(e) } });
+        else set({ error: String(e) });
+      } finally {
+        finishStartingOpen();
       }
     },
 
@@ -6601,8 +7093,15 @@ export const useStore = create<Store>((set, get) => {
           patchWs({ history });
         })(),
         (async () => {
-          const state = await api.projectGet().catch(() => null);
-          patchWs({ saved: (state?.sections.queries as SavedQuery[] | undefined) ?? [] });
+          const project = get().project;
+          try {
+            const state = await api.projectGet();
+            if (get().project === project) {
+              patchWs({ saved: savedQueriesOf(state?.sections.queries) });
+            }
+          } catch (e) {
+            if (get().project === project) patchWs({ saved: [], error: String(e) });
+          }
         })(),
       ]);
     },
@@ -6741,6 +7240,7 @@ export const useStore = create<Store>((set, get) => {
         notice: null,
         result: null,
         extraRows: [],
+        loadingMore: false,
         view: "results",
       });
       try {
@@ -6784,6 +7284,7 @@ export const useStore = create<Store>((set, get) => {
         if (cur.result?.resultId !== ws.result.resultId) return;
         patchWs({ extraRows: [...cur.extraRows, ...window.rows], loadingMore: false });
       } catch (e) {
+        if (get().sqlWorkspace.result?.resultId !== ws.result.resultId) return;
         patchWs({ loadingMore: false, error: String(e) });
       }
     },
@@ -6881,19 +7382,18 @@ export const useStore = create<Store>((set, get) => {
         ...(selection.database ? [selection.database] : []),
       ];
       const query: SavedQuery = {
-        id: crypto.randomUUID(),
+        id:
+          globalThis.crypto?.randomUUID?.() ??
+          `query-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         name: trimmed,
         sql: ws.sql,
         params: ws.params,
         sources,
       };
-      const next = [...ws.saved.filter((q) => q.name !== trimmed), query];
-      try {
-        await api.projectSetSection("queries", next);
-        patchWs({ saved: next, notice: `Saved query "${trimmed}" to the project` });
-      } catch (e) {
-        patchWs({ error: String(e) });
-      }
+      await editSavedQueries(
+        (saved) => [...saved.filter((q) => q.name !== trimmed), query],
+        `Saved query "${trimmed}" to the project`,
+      );
     },
 
     sqlLoadSavedQuery: (query) => {
@@ -6907,22 +7407,20 @@ export const useStore = create<Store>((set, get) => {
       });
     },
 
-    sqlDeleteSaved: async (id) => {
-      const ws = get().sqlWorkspace;
-      const next = ws.saved.filter((q) => q.id !== id);
-      try {
-        await api.projectSetSection("queries", next);
-        patchWs({ saved: next });
-      } catch (e) {
-        patchWs({ error: String(e) });
-      }
-    },
+    sqlDeleteSaved: (id) =>
+      editSavedQueries((saved) => {
+        const kept = saved.filter((q) => q.id !== id);
+        if (!id || kept.length !== saved.length - 1) {
+          throw new Error("Cannot delete this saved query without a unique ID.");
+        }
+        return kept;
+      }),
 
     // ----- database export (F35) -------------------------------------------------
 
     openDbExport: async () => {
       const meta = activeMeta();
-      if (!meta) return;
+      if (!meta || get().dbExport) return;
       const form: ExportForm = {
         path: null,
         table: suggestTableName(meta.fileName),
@@ -6963,7 +7461,7 @@ export const useStore = create<Store>((set, get) => {
 
     patchDbExportForm: (patch) => {
       const st = get().dbExport;
-      if (!st) return;
+      if (!st || st.starting || st.jobId != null) return;
       // Invalidate the current preview synchronously: it was computed for the
       // OLD form and must not stay actionable against the patched one. Bumping
       // the token makes any preview invoke already in flight fail its staleness
@@ -6973,10 +7471,18 @@ export const useStore = create<Store>((set, get) => {
       // debounced refresh below), so a user can never start an export whose
       // blockers/failure counts were measured against a different spec.
       dbPreviewToken++;
+      const form = { ...st.form, ...patch };
+      if (
+        form.path !== st.form.path ||
+        form.table !== st.form.table ||
+        form.mode !== st.form.mode
+      ) {
+        form.confirmReplace = false;
+      }
       set({
         dbExport: {
           ...st,
-          form: { ...st.form, ...patch },
+          form,
           preview: null,
           previewLoading: true,
           previewError: null,
@@ -6993,14 +7499,14 @@ export const useStore = create<Store>((set, get) => {
 
     chooseDbExportTarget: async (create) => {
       const st = get().dbExport;
-      if (!st) return;
+      if (!st || st.starting || st.jobId != null) return;
       const chosen = create
         ? await saveFileDialog({
             defaultPath: `${suggestTableName(st.docName)}.sqlite`,
             filters: DB_FILE_FILTERS,
           })
         : await openFileDialog({ multiple: false, filters: DB_FILE_FILTERS });
-      if (typeof chosen !== "string") return;
+      if (typeof chosen !== "string" || get().dbExport?.form !== st.form) return;
       // Picking a brand-new file forces create mode (append/replace need an
       // existing table).
       const patch: Partial<ExportForm> = create
@@ -7011,7 +7517,7 @@ export const useStore = create<Store>((set, get) => {
 
     previewDbExport: async () => {
       const st = get().dbExport;
-      if (!st) return;
+      if (!st || st.starting || st.jobId != null) return;
       const token = ++dbPreviewToken;
       set({ dbExport: { ...st, previewLoading: true, previewError: null } });
       try {
@@ -7031,16 +7537,22 @@ export const useStore = create<Store>((set, get) => {
 
     runDbExport: async () => {
       const st = get().dbExport;
-      if (!st || st.jobId != null || !st.preview) return;
-      set({ dbExport: { ...st, error: null, result: null } });
+      if (!st || st.starting || st.jobId != null || st.previewLoading) return;
+      if (!st.preview || !canRunExport(st.form, st.preview)) return;
+      const pending = { ...st, starting: true, error: null, result: null };
+      set({ dbExport: pending });
       try {
         const jobId = await api.startDbExport(st.docId, st.preview.revision, buildSpec(st.form));
-        set((s) =>
-          s.dbExport ? { dbExport: { ...s.dbExport, jobId, processed: 0, total: null } } : {},
-        );
+        if (get().dbExport !== pending) {
+          await api.cancelJob(jobId).catch(() => undefined);
+          return;
+        }
+        set({ dbExport: { ...pending, starting: false, jobId, processed: 0, total: null } });
         consumeEarlyFinish(jobId);
       } catch (e) {
-        set((s) => (s.dbExport ? { dbExport: { ...s.dbExport, error: String(e) } } : {}));
+        if (get().dbExport === pending) {
+          set({ dbExport: { ...pending, starting: false, error: String(e) } });
+        }
       }
     },
 
@@ -7074,9 +7586,9 @@ export const useStore = create<Store>((set, get) => {
 
     openColumnarInspect: async (path) => {
       // Reuse an already-open tab for this source rather than re-inspecting.
-      const existing = get().tabs.find((t) => t.path === path);
+      const existing = findOpenTab(path);
       if (existing) {
-        set((s) => switchPatch(s, existing.id));
+        set((s) => switchOnOpen(s, existing.id));
         return;
       }
       const fileName = path.split(/[\\/]/).pop() ?? path;
@@ -7119,16 +7631,23 @@ export const useStore = create<Store>((set, get) => {
       });
       // Inspect the workbook (the chooser tree). The dialog drives the per-source
       // preview once this lands and it has picked a default source.
+      const pending = get().excelImport;
+      let jobId: number | null = null;
       try {
-        const jobId = await api.excelInspect(path);
-        if (get().excelImport?.path !== path) return; // dialog closed meanwhile
+        jobId = await api.excelInspect(path);
+        if (get().excelImport !== pending) {
+          await api.cancelJob(jobId).catch(() => undefined);
+          return;
+        }
         set((s) =>
           s.excelImport ? { excelImport: { ...s.excelImport, inspectJobId: jobId } } : {},
         );
         const finished = await awaitJob(jobId);
-        if (get().excelImport?.path !== path) return;
+        if (get().excelImport?.inspectJobId !== jobId) return;
         if (finished.status === "done") {
           const workbook = await api.getExcelInspect(jobId);
+          if (get().excelImport?.inspectJobId !== jobId) return;
+          if (!workbook) throw new Error("Could not load the workbook. Open it again.");
           set((s) =>
             s.excelImport
               ? { excelImport: { ...s.excelImport, workbook, inspectJobId: null } }
@@ -7152,12 +7671,11 @@ export const useStore = create<Store>((set, get) => {
           );
         }
       } catch (e) {
-        if (get().excelImport?.path !== path) return;
-        set((s) =>
-          s.excelImport
-            ? { excelImport: { ...s.excelImport, inspectJobId: null, inspectError: String(e) } }
-            : {},
-        );
+        const current = get().excelImport;
+        if (!current || (jobId == null ? current !== pending : current.inspectJobId !== jobId)) {
+          return;
+        }
+        set({ excelImport: { ...current, inspectJobId: null, inspectError: String(e) } });
       }
     },
 
@@ -7170,9 +7688,9 @@ export const useStore = create<Store>((set, get) => {
       // later converts them). The open is a job, so await it here rather than
       // via the shared `indexing` pipeline: the restore's later steps (tab
       // order, annotations, view reapply) need the tab to exist synchronously.
-      const existing = get().tabs.find((t) => t.path === path);
+      const existing = findOpenTab(path);
       if (existing) {
-        set((s) => switchPatch(s, existing.id));
+        set((s) => switchOnOpen(s, existing.id));
         return;
       }
       try {
@@ -7187,18 +7705,22 @@ export const useStore = create<Store>((set, get) => {
           return;
         }
         const meta = await api.getMeta(started.docId);
-        set((s) => ({ ...switchPatch(s, meta.id), tabs: [...s.tabs, meta] }));
+        set((s) => ({ ...switchOnOpen(s, meta.id), tabs: [...s.tabs, meta] }));
         pushRecent(path);
       } catch (e) {
         set({ error: String(e) });
       }
     },
 
-    dismissColumnarInspect: () => set({ columnarOpen: null }),
+    dismissColumnarInspect: () => {
+      set({ columnarOpen: null });
+      void pumpProjectOpen();
+    },
 
     columnarOpenIndexed: async (options) => {
       const st = get().columnarOpen;
-      if (!st || get().indexing) return;
+      if (!st || get().indexing || startingOpen) return;
+      startingOpen = true;
       // The open job reports progress in rows (ctx.set_total = row count); use
       // the inspected row count as the placeholder until the first event.
       const total = st.inspection?.rowCount ?? null;
@@ -7225,12 +7747,15 @@ export const useStore = create<Store>((set, get) => {
             ? { columnarOpen: { ...s.columnarOpen, error: String(e) } }
             : { error: String(e) },
         );
+      } finally {
+        finishStartingOpen();
       }
     },
 
     columnarOpenEditable: async (options, force) => {
       const st = get().columnarOpen;
-      if (!st || get().indexing) return;
+      if (!st || get().indexing || startingOpen) return;
+      startingOpen = true;
       // Reports progress in rows, like the indexed open above.
       const total = st.inspection?.rowCount ?? null;
       try {
@@ -7256,6 +7781,8 @@ export const useStore = create<Store>((set, get) => {
             ? { columnarOpen: { ...s.columnarOpen, error: String(e) } }
             : { error: String(e) },
         );
+      } finally {
+        finishStartingOpen();
       }
     },
 
@@ -7301,30 +7828,29 @@ export const useStore = create<Store>((set, get) => {
       if (!st) return;
       // Supersede any in-flight preview: cancel it and reset progress.
       if (st.previewJobId != null) void api.cancelJob(st.previewJobId).catch(() => undefined);
-      set((s) =>
-        s.excelImport
-          ? {
-              excelImport: {
-                ...s.excelImport,
-                previewJobId: null,
-                previewProcessed: 0,
-                previewTotal: null,
-                previewError: null,
-              },
-            }
-          : {},
-      );
+      const pending = {
+        ...st,
+        previewJobId: null,
+        previewProcessed: 0,
+        previewTotal: null,
+        previewError: null,
+      };
+      set({ excelImport: pending });
+      let jobId: number | null = null;
       try {
-        const jobId = await api.excelImportPreview(st.path, options);
-        if (get().excelImport?.path !== st.path) return;
-        set((s) =>
-          s.excelImport ? { excelImport: { ...s.excelImport, previewJobId: jobId } } : {},
-        );
+        jobId = await api.excelImportPreview(st.path, options);
+        if (get().excelImport !== pending) {
+          await api.cancelJob(jobId).catch(() => undefined);
+          return;
+        }
+        set({ excelImport: { ...pending, previewJobId: jobId } });
         const finished = await awaitJob(jobId);
         // A newer preview may have superseded this one.
         if (get().excelImport?.previewJobId !== jobId) return;
         if (finished.status === "done") {
           const preview = await api.getExcelImportPreview(jobId);
+          if (get().excelImport?.previewJobId !== jobId) return;
+          if (!preview) throw new Error("Could not load the Excel preview. Scan again.");
           set((s) =>
             s.excelImport
               ? {
@@ -7356,12 +7882,11 @@ export const useStore = create<Store>((set, get) => {
           );
         }
       } catch (e) {
-        if (get().excelImport?.path !== st.path) return;
-        set((s) =>
-          s.excelImport
-            ? { excelImport: { ...s.excelImport, previewJobId: null, previewError: String(e) } }
-            : {},
-        );
+        const current = get().excelImport;
+        if (!current || (jobId == null ? current !== pending : current.previewJobId !== jobId)) {
+          return;
+        }
+        set({ excelImport: { ...current, previewJobId: null, previewError: String(e) } });
       }
     },
 
@@ -7373,14 +7898,17 @@ export const useStore = create<Store>((set, get) => {
     applyExcelImport: async (options) => {
       const st = get().excelImport;
       // One derive slot at a time (shared with append/join/group/reshape/json).
-      if (!st || get().derive) return;
+      if (!st || get().derive || startingOpen) return;
+      startingOpen = true;
       set({ deriveError: null });
       try {
         const started = await api.excelImportApply(st.path, options);
         get().trackDerive(started.jobId, started.docId, "excelImport");
         pushRecent(st.path);
       } catch (e) {
-        set({ deriveError: String(e) });
+        reportDeriveError("excelImport", String(e));
+      } finally {
+        finishStartingOpen();
       }
     },
 
@@ -7388,7 +7916,8 @@ export const useStore = create<Store>((set, get) => {
       const st = get().excelImport;
       if (st?.inspectJobId != null) void api.cancelJob(st.inspectJobId).catch(() => undefined);
       if (st?.previewJobId != null) void api.cancelJob(st.previewJobId).catch(() => undefined);
-      set({ excelImport: null });
+      set({ excelImport: null, deriveError: null });
+      void pumpProjectOpen();
     },
 
     exportExcel: async (sheets, options, suggestedName) => {
@@ -7484,16 +8013,20 @@ export const useStore = create<Store>((set, get) => {
     startDuplicateScan: async (spec, scope) => {
       const meta = activeMeta();
       if (!meta || get().dedup.scanJobId != null) return;
+      const scan = { spec, scope };
+      set({ dedup: { ...initialDedup, scan } });
       try {
         const jobId = await api.startDuplicateScan(meta.id, spec, scope, meta.revision);
+        if (get().dedup.scan !== scan) return;
         set((s) => ({
-          dedup: { ...s.dedup, scanJobId: jobId, processed: 0, total: null, error: null },
+          dedup: { ...s.dedup, scanJobId: jobId },
           // F39: remember the spec/scope so a duplicate-status facet resolves
           // against the same grouping without re-prompting.
           facets: { ...s.facets, dedupContext: { spec, scope } },
         }));
         consumeEarlyFinish(jobId);
       } catch (e) {
+        if (get().dedup.scan !== scan) return;
         set((s) => ({ dedup: { ...s.dedup, error: String(e) } }));
       }
     },
@@ -7507,12 +8040,14 @@ export const useStore = create<Store>((set, get) => {
 
     filterToDuplicates: async (spec, scope) => {
       const meta = activeMeta();
-      if (!meta) return;
+      if (!meta) return false;
       try {
         const updated = await api.applyDuplicateFilter(meta.id, spec, scope, meta.revision);
         reloadDoc(updated);
+        return get().activeId === meta.id && updated.filtered;
       } catch (e) {
         set({ error: String(e) });
+        return false;
       }
     },
 
@@ -7586,17 +8121,14 @@ export const useStore = create<Store>((set, get) => {
         recordFormOpen: open ? false : s.recordFormOpen,
         facets: open ? { ...s.facets, open: false } : s.facets,
       }));
-      if (open) void get().refreshExplorerProfile();
     },
 
     setExplorerColumn: (column) => {
       set({ activeExplorerColumn: column });
-      void get().refreshExplorerProfile();
     },
 
     setExplorerScope: (scope) => {
       set((s) => ({ explorer: { ...s.explorer, scope } }));
-      void get().refreshExplorerProfile();
     },
 
     refreshExplorerProfile: async () => {
@@ -7662,7 +8194,6 @@ export const useStore = create<Store>((set, get) => {
         annotationsPanelOpen: open ? false : s.annotationsPanelOpen,
         recordFormOpen: open ? false : s.recordFormOpen,
       }));
-      if (open) void get().syncFacets();
     },
 
     setFacetConfig: (config) => applyFacetConfig(config),

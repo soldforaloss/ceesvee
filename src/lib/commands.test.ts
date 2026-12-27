@@ -19,6 +19,8 @@ describe("fuzzy matching (F11)", () => {
   it("matches subsequences case-insensitively and rejects non-matches", () => {
     expect(fuzzyMatch("sav", "Save As…")).not.toBeNull();
     expect(fuzzyMatch("xyz", "Save As…")).toBeNull();
+    expect(fuzzyMatch("ae", "Save As…")?.positions).toEqual([1, 3]);
+    expect(fuzzyMatch("aa", "ab")).toBeNull();
     expect(fuzzyMatch("", "anything")?.score).toBe(0);
   });
 
@@ -155,6 +157,10 @@ describe("cell references (F11 go-to)", () => {
     expect(parseCellRef("A0")).toBeNull();
     expect(parseCellRef("0,5")).toBeNull();
     expect(parseCellRef("5,0")).toBeNull();
+    expect(parseCellRef("9".repeat(400))).toBeNull();
+    expect(parseCellRef("Z".repeat(12) + "1")).toBeNull();
+    expect(parseCellRef("1,9007199254740993")).toBeNull();
+    expect(parseCellRef("A9007199254740993")).toBeNull();
   });
 
   it("hides shortcut-only aliases from search but keeps them registered", () => {

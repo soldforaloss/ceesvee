@@ -1,7 +1,7 @@
 //! Persisted application settings (F08): named file profiles plus safe UI
 //! preferences, stored as versioned JSON in the Tauri application-data
-//! directory. Never contains document data (cell contents, samples, copied
-//! values) — only configuration.
+//! directory. SQL history can contain sensitive query text and parameters
+//! and is only returned by the dedicated history command.
 //!
 //! Corrupt or unreadable settings fail safely: the broken file is preserved
 //! as a `.corrupt` backup and defaults are returned, so one bad write can
@@ -212,7 +212,7 @@ pub struct AppSettings {
     /// [`crate::sql_workspace::SQL_HISTORY_CAP`]. Entries are DATA — loading
     /// them never prepares or executes anything; re-running is always an
     /// explicit user action.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sql_history: Vec<crate::sql_workspace::SqlHistoryEntry>,
 }
 
@@ -254,8 +254,45 @@ pub fn load_settings(dir: &Path) -> AppSettings {
     }
 }
 
+/// Keep query text and parameters out of the UI's persisted preferences snapshot.
+pub fn load_preferences(dir: &Path) -> AppSettings {
+    let mut preferences = load_settings(dir);
+    preferences.sql_history.clear();
+    preferences
+}
+
+/// The UI edits preferences from a startup snapshot. SQL history has its own
+/// commands and may have changed or been explicitly cleared since then.
+/// Return whether the recovery opt-in changed in this write.
+pub fn save_preferences(dir: &Path, mut preferences: AppSettings) -> AppResult<bool> {
+    let mut recovery_changed = false;
+    update_settings(dir, |current| {
+        recovery_changed = current.recovery_enabled != preferences.recovery_enabled;
+        preferences.sql_history = std::mem::take(&mut current.sql_history);
+        *current = preferences;
+    })?;
+    Ok(recovery_changed)
+}
+
+/// Serialize the whole read/modify/write, including history edits from SQL jobs.
+/// Never replace an unreadable file with defaults during a partial update.
+pub fn update_settings(dir: &Path, edit: impl FnOnce(&mut AppSettings)) -> AppResult<()> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER
+        .lock()
+        .map_err(|_| AppError::Other("settings lock poisoned".into()))?;
+    let mut settings = match std::fs::read(dir.join(SETTINGS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| AppError::Other(format!("cannot update invalid settings: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppSettings::default(),
+        Err(e) => return Err(e.into()),
+    };
+    edit(&mut settings);
+    save_settings(dir, &settings)
+}
+
 /// Persist settings atomically (via the F03 staging + swap pipeline).
-pub fn save_settings(dir: &Path, settings: &AppSettings) -> AppResult<()> {
+fn save_settings(dir: &Path, settings: &AppSettings) -> AppResult<()> {
     std::fs::create_dir_all(dir)?;
     let json = serde_json::to_vec_pretty(settings)
         .map_err(|e| AppError::Other(format!("settings serialization failed: {e}")))?;
@@ -974,6 +1011,15 @@ mod tests {
         let loaded = load_settings(dir.path());
         assert_eq!(loaded.profiles.len(), 1);
         assert_eq!(loaded.profiles[0].name, "orders");
+    }
+
+    #[test]
+    fn preference_update_preserves_an_invalid_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        std::fs::write(&path, b"{ not json !!!").unwrap();
+        assert!(save_preferences(dir.path(), AppSettings::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json !!!");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { nonPiiColumns, redactionNeedsSecret } from "../lib/pii";
 import * as api from "../lib/tauri";
@@ -32,7 +32,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
   const cancelScan = useStore((s) => s.cancelPiiScan);
   const loadCached = useStore((s) => s.loadCachedPiiReport);
   const clearReport = useStore((s) => s.clearPiiReport);
-  const refresh = useStore((s) => s.refreshActiveDoc);
+  const applyUpdate = useStore((s) => s.applyDocumentUpdate);
   const setSelection = useStore((s) => s.setSelection);
   const setModal = useStore((s) => s.setModal);
 
@@ -50,6 +50,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
   const [salt, setSalt] = useState("");
   const [target, setTarget] = useState<{ detector: number; column: number } | null>(null);
   const [preview, setPreview] = useState<RedactionPreview | null>(null);
+  const previewRequest = useRef(0);
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -60,8 +61,13 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
   const { report, spec, scanJobId, processed, total, error } = pii;
   const scanning = scanJobId != null;
 
+  useEffect(() => {
+    previewRequest.current += 1;
+    setPreview(null);
+  }, [report, target, actionKind, replacement, keepN, secret, salt]);
+
   if (!meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
   const stale = report !== null && report.revision !== meta.revision;
   const headers = meta.headers.map((h, i) => h || `Column ${i + 1}`);
 
@@ -84,7 +90,6 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
 
   const runScan = () => {
     setTarget(null);
-    setPreview(null);
     setActionError(null);
     void startScan({ detectors: buildDetectors(), scope: { type: "all" } });
   };
@@ -104,20 +109,21 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
 
   const runPreview = async () => {
     if (!spec || !report || !target) return;
+    const request = ++previewRequest.current;
+    setPreview(null);
     setActionError(null);
     try {
-      setPreview(
-        await api.previewRedaction(
-          meta.id,
-          spec,
-          target.detector,
-          target.column,
-          buildAction(),
-          report.revision,
-        ),
+      const next = await api.previewRedaction(
+        meta.id,
+        spec,
+        target.detector,
+        target.column,
+        buildAction(),
+        report.revision,
       );
+      if (previewRequest.current === request) setPreview(next);
     } catch (e) {
-      setActionError(String(e));
+      if (previewRequest.current === request) setActionError(String(e));
     }
   };
 
@@ -130,7 +136,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
       // Reuse the previewed salt so the applied pseudonyms match it.
       const finalAction: RedactionAction =
         action.type === "pseudonymize" && preview.salt ? { ...action, salt: preview.salt } : action;
-      await api.applyRedaction(
+      const updated = await api.applyRedaction(
         meta.id,
         spec,
         target.detector,
@@ -138,12 +144,13 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
         finalAction,
         report.revision,
       );
-      await refresh();
+      if (!applyUpdate(meta, updated) || useStore.getState().pii.report !== report) return;
       clearReport();
       setPreview(null);
       setTarget(null);
     } catch (e) {
-      setActionError(String(e));
+      if (useStore.getState().activeId === meta.id) setActionError(String(e));
+      else useStore.getState().setError(String(e));
     } finally {
       setWorking(false);
     }
@@ -151,7 +158,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
 
   const exportNonPii = () => {
     if (!report) return;
-    const safe = nonPiiColumns(report.findings, headers.length);
+    const safe = nonPiiColumns([...report.findings, ...report.sensitivityFlags], headers.length);
     if (!safe) {
       setActionError("every column has findings — nothing safe to export");
       return;
@@ -294,10 +301,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
               return (
                 <button
                   key={i}
-                  onClick={() => {
-                    setTarget({ detector: f.detector, column: f.column });
-                    setPreview(null);
-                  }}
+                  onClick={() => setTarget({ detector: f.detector, column: f.column })}
                   disabled={stale}
                   className={`flex w-full items-center gap-2 rounded border px-2 py-1 text-left ${
                     selected
@@ -333,10 +337,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={actionKind}
-                onChange={(e) => {
-                  setActionKind(e.target.value as ActionKind);
-                  setPreview(null);
-                }}
+                onChange={(e) => setActionKind(e.target.value as ActionKind)}
                 className={selectCls}
               >
                 {Object.entries(ACTION_LABELS).map(([value, label]) => (
@@ -348,10 +349,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
               {actionKind === "fixedReplacement" && (
                 <input
                   value={replacement}
-                  onChange={(e) => {
-                    setReplacement(e.target.value);
-                    setPreview(null);
-                  }}
+                  onChange={(e) => setReplacement(e.target.value)}
                   className={inputCls}
                 />
               )}
@@ -361,10 +359,7 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
                   min={1}
                   max={32}
                   value={keepN}
-                  onChange={(e) => {
-                    setKeepN(Number(e.target.value));
-                    setPreview(null);
-                  }}
+                  onChange={(e) => setKeepN(Number(e.target.value))}
                   className="w-16 rounded border border-zinc-300 bg-transparent px-1 py-0.5 dark:border-zinc-600"
                 />
               )}
@@ -373,19 +368,13 @@ export function PiiDialog({ onClose }: { onClose: () => void }) {
                   <input
                     type="password"
                     value={secret}
-                    onChange={(e) => {
-                      setSecret(e.target.value);
-                      setPreview(null);
-                    }}
+                    onChange={(e) => setSecret(e.target.value)}
                     placeholder="secret (never stored)"
                     className={inputCls}
                   />
                   <input
                     value={salt}
-                    onChange={(e) => {
-                      setSalt(e.target.value);
-                      setPreview(null);
-                    }}
+                    onChange={(e) => setSalt(e.target.value)}
                     placeholder="salt (blank = generate)"
                     className={inputCls}
                   />

@@ -5,6 +5,8 @@
 //! a UTF-8 `String`; encoding back out supports UTF-8, UTF-16 (LE/BE) and
 //! Windows-1252 (which is also the practical superset of ISO-8859-1/Latin-1).
 
+use std::borrow::Cow;
+
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8};
 
 /// The encodings we expose in the override UI, in display order.
@@ -20,21 +22,36 @@ pub fn from_name(name: &str) -> &'static Encoding {
 ///
 /// Returns the detected encoding plus whether a byte-order mark was present.
 pub fn detect(bytes: &[u8]) -> (&'static Encoding, bool) {
+    detect_sample(bytes, true)
+}
+
+/// A bounded prefix can end mid-codepoint. Only signal end-of-input when
+/// these bytes actually include the end of the source.
+pub fn detect_sample(bytes: &[u8], complete: bool) -> (&'static Encoding, bool) {
     if let Some((encoding, _bom_len)) = Encoding::for_bom(bytes) {
         return (encoding, true);
     }
+    // chardetng prefers valid UTF-8 with allow_utf8, except for ASCII
+    // escape sequences that can designate ISO-2022-JP. Skip scoring every
+    // legacy encoding on ordinary UTF-8 files, including partial probes.
+    if !bytes.contains(&0x1b)
+        && match std::str::from_utf8(bytes) {
+            Ok(_) => true,
+            Err(e) => !complete && e.error_len().is_none(),
+        }
+    {
+        return (UTF_8, false);
+    }
     let mut detector = chardetng::EncodingDetector::new();
-    detector.feed(bytes, true);
+    detector.feed(bytes, complete);
     // `allow_utf8 = true` lets the detector report UTF-8 for clean ASCII/UTF-8.
     (detector.guess(None, true), false)
 }
 
-/// Decode raw bytes to a UTF-8 `String`, stripping a leading BOM that matches
-/// `encoding`. The boolean indicates whether any malformed sequences were
-/// replaced with U+FFFD.
-pub fn decode(bytes: &[u8], encoding: &'static Encoding) -> (String, bool) {
-    let (cow, had_errors) = encoding.decode_with_bom_removal(bytes);
-    (cow.into_owned(), had_errors)
+/// Borrow valid UTF-8 instead of allocating a second full input buffer.
+/// Strip a matching BOM and report malformed sequences replaced with U+FFFD.
+pub fn decode<'a>(bytes: &'a [u8], encoding: &'static Encoding) -> (Cow<'a, str>, bool) {
+    encoding.decode_with_bom_removal(bytes)
 }
 
 /// Encode a UTF-8 string into the target encoding's bytes, also reporting
@@ -91,6 +108,48 @@ pub fn bom_for(encoding: &'static Encoding) -> &'static [u8] {
 mod tests {
     use super::*;
     use encoding_rs::WINDOWS_1252;
+
+    #[test]
+    fn utf8_decoding_borrows_the_original_input_including_after_a_bom() {
+        for bytes in [
+            b"name,caf\xC3\xA9".as_slice(),
+            b"\xEF\xBB\xBFname,caf\xC3\xA9",
+        ] {
+            let (decoded, errors) = decode(bytes, UTF_8);
+            assert!(!errors);
+            assert_eq!(decoded, "name,café");
+            let start = bytes.len() - decoded.len();
+            assert_eq!(decoded.as_ptr(), bytes[start..].as_ptr());
+        }
+    }
+
+    #[test]
+    fn utf8_detection_matches_the_full_detector_for_prefixes_and_legacy_text() {
+        // ISO-2022-JP can look like ASCII to an ordinary UTF-8 validator.
+        let (japanese, errors) = encode_checked("日本語", encoding_rs::ISO_2022_JP);
+        assert!(!errors);
+        assert_eq!(detect(&japanese).0, encoding_rs::ISO_2022_JP);
+        for bytes in [
+            japanese.as_slice(),
+            "name,price\nété,€5\n東京,42🍊".as_bytes(),
+            b"sku,price\nbook,\x805.00\n",
+            b"\x1b[31mASCII",
+            b"n,\xC3\x28",
+        ] {
+            for end in 0..=bytes.len() {
+                for complete in [false, true] {
+                    let prefix = &bytes[..end];
+                    let mut detector = chardetng::EncodingDetector::new();
+                    detector.feed(prefix, complete);
+                    assert_eq!(
+                        detect_sample(prefix, complete),
+                        (detector.guess(None, true), false),
+                        "prefix {prefix:?}, complete {complete}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn detects_utf8_bom() {

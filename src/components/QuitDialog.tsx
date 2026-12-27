@@ -1,4 +1,4 @@
-import { useStore } from "../store/useStore";
+import { useStore, useUnsavedTabs } from "../store/useStore";
 import { Modal } from "./Modal";
 
 /**
@@ -7,15 +7,16 @@ import { Modal } from "./Modal";
  */
 export function QuitDialog() {
   const open = useStore((s) => s.quitPromptOpen);
-  const dirtyTabs = useStore((s) => s.tabs.filter((t) => t.dirty));
+  const dirtyTabs = useUnsavedTabs();
   const setOpen = useStore((s) => s.setQuitPromptOpen);
   const confirmQuit = useStore((s) => s.confirmQuit);
+  const saving = useStore((s) => s.saving);
   const isProjectDirty = useStore((s) => s.isProjectDirty);
   const project = useStore((s) => s.project);
-  const projectDirty = isProjectDirty();
 
   if (!open) return null;
 
+  const projectDirty = isProjectDirty();
   const docCount = dirtyTabs.length;
 
   return (
@@ -27,11 +28,19 @@ export function QuitDialog() {
           <button onClick={() => setOpen(false)} className={btnGhost}>
             Cancel
           </button>
-          <button onClick={() => void confirmQuit("discard")} className={btnDanger}>
+          <button
+            disabled={!!saving}
+            onClick={() => void confirmQuit("discard")}
+            className={btnDanger}
+          >
             Discard all and quit
           </button>
-          <button onClick={() => void confirmQuit("save")} className={btnPrimary}>
-            Save all and quit
+          <button
+            disabled={!!saving}
+            onClick={() => void confirmQuit("save")}
+            className={btnPrimary}
+          >
+            {saving ? "Saving…" : "Save all and quit"}
           </button>
         </>
       }

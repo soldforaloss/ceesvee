@@ -54,7 +54,16 @@ function substringMatch(q: string, h: string, haystack: string): FuzzyMatch | nu
 }
 
 function fuzzySubsequence(q: string, h: string, haystack: string): FuzzyMatch | null {
-  const positions: number[] = [];
+  // A later word boundary may strand the rest of the query ("ae" in
+  // "Save As"). Find the latest viable position for each character first.
+  const positions = new Array<number>(q.length);
+  let end = h.length;
+  for (let qi = q.length - 1; qi >= 0; qi--) {
+    if (end === 0) return null;
+    end = h.lastIndexOf(q[qi], end - 1);
+    if (end < 0) return null;
+    positions[qi] = end;
+  }
   let score = 0;
   let hi = 0;
   let lastHit = -2;
@@ -66,7 +75,7 @@ function fuzzySubsequence(q: string, h: string, haystack: string): FuzzyMatch | 
     // C + the 'd' inside "Copy".
     let found = -1;
     let boundaryFound = -1;
-    for (let i = hi; i < h.length; i++) {
+    for (let i = hi; i <= positions[qi]; i++) {
       if (h[i] !== ch) continue;
       if (found === -1) found = i;
       if (isBoundary(haystack, i)) {
@@ -84,7 +93,7 @@ function fuzzySubsequence(q: string, h: string, haystack: string): FuzzyMatch | 
     if (pick === qi) score += SCORE_PREFIX_BONUS; // aligned with the very start
     score -= Math.max(0, pick - hi) * GAP_PENALTY;
 
-    positions.push(pick);
+    positions[qi] = pick;
     lastHit = pick;
     hi = pick + 1;
   }

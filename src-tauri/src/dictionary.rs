@@ -203,7 +203,15 @@ fn value_of(f: &DictionaryField, key: DictionaryFieldKey) -> Option<String> {
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty())
                 .collect();
-            (!vals.is_empty()).then(|| vals.join(", "))
+            // A comma inside one value must not compare equal to the
+            // separator between two distinct allowed values during merge.
+            (!vals.is_empty()).then(|| {
+                if vals.iter().any(|v| v.contains([',', '"'])) {
+                    serde_json::to_string(&vals).expect("strings serialize as JSON")
+                } else {
+                    vals.join(", ")
+                }
+            })
         }
         DictionaryFieldKey::Example => text(&f.example),
         DictionaryFieldKey::Owner => text(&f.owner),
@@ -1459,6 +1467,31 @@ mod tests {
         );
         // The first same-named column is untouched.
         assert!(applied.dictionary.field(&d.column_ids()[0]).is_none());
+    }
+
+    #[test]
+    fn merge_keeps_allowed_value_boundaries_in_conflicts() {
+        let mut d = doc("place\nLondon\n");
+        let mut existing = field("c0");
+        existing.allowed_values = vec!["London, UK".into()];
+        d.set_dictionary_field(existing);
+        let incoming = export_of(vec![export_entry("c0", "place", |f| {
+            f.allowed_values = vec!["London".into(), "UK".into()];
+        })]);
+        let plan = plan_merge(&d, &incoming, MergeMatchBy::ColumnId);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_ne!(plan.conflicts[0].existing, plan.conflicts[0].incoming);
+        let applied = apply_merge(
+            &d,
+            &incoming,
+            MergeMatchBy::ColumnId,
+            &MergeResolution::TakeAllIncoming,
+        )
+        .unwrap();
+        assert_eq!(
+            applied.dictionary.field("c0").unwrap().allowed_values,
+            ["London", "UK"]
+        );
     }
 
     #[test]

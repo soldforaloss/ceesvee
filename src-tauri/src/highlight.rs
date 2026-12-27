@@ -16,14 +16,15 @@
 //!
 //! Every enabled rule is evaluated in Rust against the document plus, for the
 //! analysis-backed conditions, the relevant cached analysis result. Each rule's
-//! match set is cached and invalidated by the triple
-//! `(rule revision, data revision, analysis revision)`:
+//! match set is cached and invalidated by four revisions:
 //!
 //! * **rule revision** — a per-rule counter bumped only when THAT rule's
 //!   definition changes, so editing one rule never invalidates another's cache;
 //! * **data revision** — the max of the rule's scanned columns' revisions (or
 //!   the whole-document revision for row-level / all-column rules), so an edit
 //!   to an unrelated column keeps a column-scoped rule's cache warm;
+//! * **schema revision** — an edit to a column declaration can change which
+//!   cells are valid even if all their values stay the same;
 //! * **analysis revision** — a fingerprint of the analysis cache the condition
 //!   reads (outlier/cross-column/diagnostics), so re-running an analysis
 //!   refreshes the highlight without a data change.
@@ -1153,10 +1154,11 @@ struct RuleEntry {
     revision: u64,
 }
 
-/// A rule's cached match set, valid while the triple key still matches.
+/// A rule's cached match set, valid while all revisions still match.
 struct CachedMatches {
     rule_revision: u64,
     data_revision: u64,
+    schema_revision: u64,
     analysis_revision: u64,
     matches: MatchSet,
 }
@@ -1267,6 +1269,7 @@ impl DocState {
             let valid = self.cache.get(&entry.rule.id).is_some_and(|c| {
                 c.rule_revision == entry.revision
                     && c.data_revision == data_rev
+                    && c.schema_revision == doc.schema_revision()
                     && c.analysis_revision == analysis_rev
             });
             if !valid {
@@ -1288,6 +1291,7 @@ impl DocState {
                 CachedMatches {
                     rule_revision,
                     data_revision: data_rev,
+                    schema_revision: doc.schema_revision(),
                     analysis_revision: analysis_rev,
                     matches,
                 },
@@ -1494,20 +1498,19 @@ impl DocState {
         let volatile = self.volatile_matches(doc, actx)?;
         let order = self.winning_order();
         let column_ids = doc.column_ids();
-        let n_cols = doc.n_cols();
 
-        let scope_rows = crate::export_scope::resolve_scope(doc, scope)?.rows;
+        let scope = crate::export_scope::resolve_scope(doc, scope)?;
         if let Some(ctx) = ctx {
-            ctx.set_total(scope_rows.len() as u64);
+            ctx.set_total(scope.rows.len() as u64);
         }
         let mut entries = Vec::new();
-        for abs in scope_rows {
-            // The report scans scope_rows × columns × rules; checkpoint once per
+        for abs in scope.rows {
+            // The report scans rows × columns × rules; checkpoint once per
             // row so a large report stays cancellable and reports progress.
             if let Some(ctx) = ctx {
                 ctx.advance(1)?;
             }
-            for col in 0..n_cols {
+            for &col in &scope.cols {
                 let mut winning = true;
                 for &entry_idx in &order {
                     let rule = &self.entries[entry_idx].rule;
@@ -2400,6 +2403,25 @@ mod tests {
     // ----- targeted cache invalidation -----------------------------------
 
     #[test]
+    fn cached_invalid_rule_reacts_to_schema_edits_without_a_cell_edit() {
+        let mut d = doc("n\nabc\n");
+        let mut state = DocState::default();
+        let ctx = AnalysisContext::default();
+        state
+            .set_rules(vec![rule(
+                "invalid",
+                HighlightCondition::Invalid { column_id: None },
+                HighlightTarget::Cell,
+            )])
+            .unwrap();
+        assert!(state.window(&d, &ctx, 0, 1).unwrap().cells.is_empty());
+        d.set_column_schema(ColumnSchema::new("c0", "n", LogicalType::Integer));
+        assert_eq!(state.window(&d, &ctx, 0, 1).unwrap().cells.len(), 1);
+        d.remove_column_schema("c0");
+        assert!(state.window(&d, &ctx, 0, 1).unwrap().cells.is_empty());
+    }
+
+    #[test]
     fn editing_one_rule_leaves_the_others_cache() {
         let d = doc("a,b\nx,y");
         let c0 = col_id(&d, 0);
@@ -2547,6 +2569,28 @@ mod tests {
     }
 
     // ----- report export --------------------------------------------------
+
+    #[test]
+    fn report_obeys_the_selected_column_scope_and_order() {
+        let d = doc("a,b,c\nhit,1,2\n");
+        let r = rule(
+            "row",
+            HighlightCondition::Equals {
+                column_id: Some("c0".into()),
+                value: "hit".into(),
+                case_sensitive: true,
+            },
+            HighlightTarget::Row,
+        );
+        let scope = ExportScope::SelectedColumns {
+            columns: vec![2, 1],
+        };
+        let report = build_report(vec![r], &d, &AnalysisContext::default(), &scope, None).unwrap();
+        assert_eq!(
+            report.entries.iter().map(|e| e.col).collect::<Vec<_>>(),
+            [2, 1]
+        );
+    }
 
     #[test]
     fn report_export_json_and_csv_round_trip() {

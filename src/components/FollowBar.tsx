@@ -15,7 +15,7 @@ export function FollowBar() {
   const startFollowFile = useStore((s) => s.startFollowFile);
   const closeTab = useStore((s) => s.closeTab);
   const jumpToCell = useStore((s) => s.jumpToCell);
-  const refresh = useStore((s) => s.refreshActiveDoc);
+  const applyUpdate = useStore((s) => s.applyDocumentUpdate);
 
   if (!meta?.follow) return null;
   const state = followState[meta.id];
@@ -23,13 +23,17 @@ export function FollowBar() {
 
   const restart = async () => {
     const path = meta.path;
+    if (!path) return;
     await closeTab(meta.id);
-    if (path) await startFollowFile(path);
+    if (!useStore.getState().tabs.some((tab) => tab.id === meta.id)) await startFollowFile(path);
   };
 
   const filterNew = async () => {
-    await api.setRowRangeFilter(meta.id, state.baselineRows);
-    await refresh();
+    try {
+      applyUpdate(meta, await api.setRowRangeFilter(meta.id, state.baselineRows));
+    } catch (e) {
+      useStore.getState().setError(String(e));
+    }
   };
 
   return (

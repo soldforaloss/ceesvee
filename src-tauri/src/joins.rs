@@ -93,6 +93,13 @@ fn default_suffix() -> String {
 /// Valid or Invalid — never null-ish.
 fn key_component(norm: &JoinNormalization, value: &str, schema: Option<&ColumnSchema>) -> String {
     let base = if norm.trim { value.trim() } else { value };
+    let number_key = |n: f64| {
+        if n == 0.0 {
+            "n:0".to_string()
+        } else {
+            format!("n:{n}")
+        }
+    };
     let text_key = || {
         let text = if norm.case_insensitive {
             base.to_lowercase()
@@ -108,7 +115,7 @@ fn key_component(norm: &JoinNormalization, value: &str, schema: Option<&ColumnSc
             // value keys as text (excluded from numeric equivalence) rather
             // than being re-parsed under the generic heuristic.
             return match crate::schema::numeric_cell(s, base) {
-                crate::schema::NumericCell::Value(n) => format!("n:{n}"),
+                crate::schema::NumericCell::Value(n) => number_key(n),
                 _ => text_key(),
             };
         }
@@ -121,7 +128,7 @@ fn key_component(norm: &JoinNormalization, value: &str, schema: Option<&ColumnSc
     }
     if norm.numeric_equal {
         if let Some(n) = analyze::as_number(base.trim()) {
-            return format!("n:{n}");
+            return number_key(n);
         }
     }
     if norm.date_equal {
@@ -151,9 +158,9 @@ fn row_key(
         if nullish && !norm.blank_equal {
             return None;
         }
-        if nullish && !blank {
-            // A null token under blank_equal keys like an EMPTY cell, so
-            // "NULL" and "" group together once blanks are declared equal.
+        if nullish {
+            // Whitespace-only cells and declared null tokens both match
+            // empty cells under blank_equal, even when trim is off.
             key.push("t:".to_string());
             continue;
         }
@@ -589,6 +596,20 @@ mod tests {
         let left_join = run_join(&left, &right, &spec(JoinType::Left)).unwrap();
         assert_eq!(left_join.n_rows(), 2);
         assert_eq!(left_join.rows()[0], vec!["", "1", ""]);
+    }
+
+    #[test]
+    fn inner_join_retains_whitespace_blanks_and_signed_zero_when_equated() {
+        let left = doc("k,l\n   ,blank\n-0,zero\n");
+        let right = doc("k,r\n,1\n0,2\n");
+        let mut s = spec(JoinType::Inner);
+        s.normalization.trim = false;
+        s.normalization.blank_equal = true;
+        s.normalization.numeric_equal = true;
+        let out = run_join(&left, &right, &s).unwrap();
+        assert_eq!(out.n_rows(), 2);
+        assert_eq!(out.rows()[0], ["   ", "blank", "1"]);
+        assert_eq!(out.rows()[1], ["-0", "zero", "2"]);
     }
 
     #[test]

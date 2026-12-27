@@ -24,8 +24,11 @@ export function TagToColumnDialog() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    setInfo(null);
     if (!tag) return;
     setName(tag);
+    setMode("new");
+    setColumn(0);
     let cancelled = false;
     void preview(tag).then((p) => {
       if (!cancelled) setInfo(p);
@@ -33,20 +36,26 @@ export function TagToColumnDialog() {
     return () => {
       cancelled = true;
     };
-  }, [tag, preview]);
+  }, [tag, preview, meta?.id]);
 
   if (!tag || !meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
 
   const doApply = async () => {
+    if (!info || info.tag !== tag || busy) return;
     const target: TagToColumnTarget =
       mode === "new"
         ? { type: "newColumn", name: name.trim() || tag }
         : { type: "existingColumn", column };
     setBusy(true);
-    const ok = await apply(tag, target);
+    const ok = await apply(info, target);
     setBusy(false);
-    if (ok) close();
+    if (
+      ok &&
+      useStore.getState().activeId === meta.id &&
+      useStore.getState().tagToColumnTag === tag
+    )
+      close();
   };
 
   return (
@@ -74,7 +83,9 @@ export function TagToColumnDialog() {
     >
       {readOnly && (
         <p className="mb-2 rounded bg-amber-50 px-2 py-1.5 text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
-          This document is read-only (indexed). Convert it to editable to write a column.
+          {meta.follow
+            ? "Stop following to write a column."
+            : "Convert this indexed document to editable to write a column."}
         </p>
       )}
 

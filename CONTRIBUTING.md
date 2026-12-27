@@ -13,7 +13,7 @@ up and the standards we hold contributions to.
    npm run tauri dev
    ```
 
-   You'll need Node.js 18+, a stable Rust toolchain, and the
+   You'll need Node.js 20.19+ (20.x), 22.13+ (22.x), or 24+, stable Rust 1.90+, and the
    [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your
    platform.
 
@@ -47,15 +47,25 @@ Run the full local check suite — these mirror CI and must pass:
 ```bash
 # Front end
 npm run lint
+npm run format:check
 npm run typecheck
 npm test
 npm run build
 
 # Rust
 cargo fmt   --manifest-path src-tauri/Cargo.toml --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test  --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+# Native Linux smoke test with Xvfb, xauth, xdotool, xclip and dbus-run-session
+cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+bash scripts/smoke-linux.sh
 ```
+
+Pass a binary path to test an installed package. To run the same checks
+against an AppImage on a host without FUSE, use
+`APPIMAGE_EXTRACT_AND_RUN=1 bash scripts/smoke-linux.sh /path/to/CEESVEE.AppImage`.
+The script uses temporary files, a private display, and an isolated session bus.
 
 `npm run format` (Prettier) and `cargo fmt` will fix most formatting for you.
 

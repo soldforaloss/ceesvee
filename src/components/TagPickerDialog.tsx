@@ -13,7 +13,7 @@ import { Modal } from "./Modal";
 export function TagPickerDialog() {
   const target = useStore((s) => s.annotationTagTarget);
   const close = useStore((s) => s.closeTagPicker);
-  const tags = useStore((s) => s.annotationsView?.tags ?? []);
+  const tags = useStore((s) => s.annotationsView?.tags) ?? [];
   const applyRowMarks = useStore((s) => s.applyRowMarks);
   const [newTag, setNewTag] = useState("");
   const [busy, setBusy] = useState(false);

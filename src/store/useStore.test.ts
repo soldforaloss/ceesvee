@@ -15,14 +15,27 @@ import type {
 } from "../types";
 import type { ExportForm } from "../lib/dbExport";
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
+const destroy = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn(), ask: vi.fn() }));
 vi.mock("@tauri-apps/api/window", () => ({
-  getCurrentWindow: () => ({ destroy: vi.fn(), onCloseRequested: vi.fn() }),
+  getCurrentWindow: () => ({ destroy, onCloseRequested: vi.fn() }),
 }));
 vi.mock("../lib/tauri", () => ({
   closeDocument: vi.fn().mockResolvedValue(undefined),
+  saveRecordDraft: vi.fn(),
+  startSave: vi.fn(),
+  startExport: vi.fn(),
+  checkEncodingCompatibility: vi.fn(),
+  applyReparse: vi.fn(),
+  applyTagToColumn: vi.fn(),
+  projectSetSection: vi.fn(),
+  projectSave: vi.fn(),
+  getFileFingerprint: vi.fn(),
   probeOpen: vi.fn(),
   openFile: vi.fn(),
+  checkExternalChange: vi.fn(),
+  setCell: vi.fn(),
+  replaceAll: vi.fn(),
   startOpenIndexed: vi.fn(),
   getMeta: vi.fn(),
   find: vi.fn().mockResolvedValue([]),
@@ -50,6 +63,7 @@ vi.mock("../lib/tauri", () => ({
   projectGet: vi.fn(),
 }));
 
+import { ask, save } from "@tauri-apps/plugin-dialog";
 import * as api from "../lib/tauri";
 import { INDEXED_FIND_LIMIT, useStore, type DbExportState } from "./useStore";
 
@@ -85,6 +99,8 @@ describe("per-document UI state (F08)", () => {
       tabs: [meta(1), meta(2)],
       activeId: 1,
       uiStates: {},
+      record: useStore.getInitialState().record,
+      quitPromptOpen: false,
       find: { ...useStore.getState().find, query: "", open: false, matches: [], index: 0 },
       columnWidths: {},
       frozenColumnCount: 0,
@@ -147,6 +163,261 @@ describe("per-document UI state (F08)", () => {
     expect(now.columnWidths).toEqual({ 1: 99 });
   });
 
+  it("keeps failed edits distinct from successful saves and resets the editor on tab change", async () => {
+    const s = useStore.getState();
+    s.openCellEditor(0, 0);
+    vi.mocked(api.setCell).mockRejectedValueOnce(new Error("strict validation"));
+    expect(await s.setCell(0, 0, "bad")).toBe(false);
+    expect(useStore.getState().error).toContain("strict validation");
+    expect(useStore.getState().dataVersion).toBeGreaterThan(s.dataVersion);
+    vi.mocked(api.setCell).mockResolvedValueOnce({ ...meta(1), dirty: true });
+    expect(await s.setCell(0, 0, "good")).toBe(true);
+    expect(useStore.getState().tabs[0].dirty).toBe(true);
+    s.setActive(2);
+    expect(useStore.getState().cellEditor).toBeNull();
+  });
+
+  it("does not prompt for external changes to a live file being followed", async () => {
+    useStore.setState({ tabs: [{ ...meta(1), follow: true }, meta(2)] });
+    await useStore.getState().checkExternalChanges();
+    expect(api.checkExternalChange).not.toHaveBeenCalledWith(1);
+    expect(api.checkExternalChange).toHaveBeenCalledWith(2);
+  });
+
+  it("never replaces a dirty tab from a stale external-change prompt", async () => {
+    const change = { changed: true, exists: true, disk: null, stored: null };
+    useStore.setState({
+      tabs: [{ ...meta(1), dirty: true }],
+      externalPrompt: { docId: 1, change },
+    });
+    await useStore.getState().resolveExternalPrompt("reload");
+    expect(api.applyReparse).not.toHaveBeenCalled();
+    expect(useStore.getState().externalPrompt?.docId).toBe(1);
+    useStore.setState({ externalPrompt: null });
+  });
+
+  it("retains the current dialect when reloading an externally changed file", async () => {
+    const change = { changed: true, exists: true, disk: null, stored: null };
+    useStore.setState({ externalPrompt: { docId: 1, change } });
+    vi.mocked(api.applyReparse).mockResolvedValueOnce(meta(1));
+    await useStore.getState().resolveExternalPrompt("reload");
+    expect(api.applyReparse).toHaveBeenCalledWith(1, expect.any(Object), meta(1).revision, true);
+  });
+
+  it("keeps the export tied to the reviewed revision across the file picker and encoding retry", async () => {
+    vi.mocked(save).mockResolvedValueOnce("copy.csv");
+    vi.mocked(api.checkEncodingCompatibility).mockResolvedValueOnce({
+      compatible: false,
+      encoding: "windows-1252",
+      affectedCells: 1,
+      samples: [],
+    });
+    const operation = useStore.getState().exportScoped(
+      {
+        delimiter: ",",
+        encoding: "windows-1252",
+        quoteStyle: "minimal",
+        lineEnding: "lf",
+        bom: false,
+        includeHeaders: true,
+      },
+      { type: "visibleRows" },
+      { type: "none" },
+      false,
+    );
+    await operation;
+    useStore.setState({ tabs: [{ ...meta(1), revision: 3 }] });
+    vi.mocked(api.startExport).mockRejectedValueOnce("stale revision");
+    await useStore.getState().resolveEncodingIssues("UTF-8");
+    expect(api.startExport).toHaveBeenCalledWith(
+      1,
+      "copy.csv",
+      expect.anything(),
+      { type: "visibleRows" },
+      { type: "none" },
+      false,
+      1,
+    );
+  });
+
+  it.each(["UTF-16LE", "UTF-16BE"])("makes a %s save retry auto-detectable", async (encoding) => {
+    useStore.setState({ tabs: [{ ...meta(1), path: "legacy.csv", encoding: "windows-1252" }] });
+    vi.mocked(api.checkEncodingCompatibility).mockResolvedValueOnce({
+      compatible: false,
+      encoding: "windows-1252",
+      affectedCells: 1,
+      samples: [],
+    });
+    await useStore.getState().saveActive(false);
+    vi.mocked(api.startSave).mockRejectedValueOnce("cancelled");
+    await useStore.getState().resolveEncodingIssues(encoding);
+    expect(api.startSave).toHaveBeenCalledWith(
+      1,
+      "legacy.csv",
+      expect.objectContaining({ encoding, bom: true }),
+      1,
+    );
+  });
+
+  it("surfaces a failed Save As dialog and clears the busy indicator", async () => {
+    vi.mocked(save).mockRejectedValueOnce(new Error("dialog unavailable"));
+    await useStore.getState().saveActive(true);
+    expect(useStore.getState().busy).toBe(false);
+    expect(useStore.getState().error).toContain("dialog unavailable");
+  });
+
+  it("ignores a search that finishes in a different tab or after a query change", async () => {
+    const s = useStore.getState();
+    s.updateFind({ open: true, query: "first" });
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 0, col: 1 }]);
+    const pending = s.runFind();
+    s.updateFind({ query: "second" });
+    await pending;
+    expect(useStore.getState().find.matches).toEqual([]);
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 0, col: 2 }]);
+    const second = s.runFind();
+    s.setActive(2);
+    await second;
+    expect(useStore.getState().find.matches).toEqual([]);
+  });
+
+  it("coalesces duplicate refresh requests queued behind a slow search", async () => {
+    const s = useStore.getState();
+    const find = vi.mocked(api.find);
+    find.mockClear();
+    find
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ row: 0, col: 1 }])
+      .mockResolvedValueOnce([]);
+    s.updateFind({ open: true, query: "old" });
+    const start = s.runFind();
+    s.updateFind({ query: "new" });
+    await Promise.all([start, s.runFind(), s.runFind()]);
+    expect(api.find).toHaveBeenCalledTimes(2);
+    expect(useStore.getState().find.matches).toEqual([{ row: 0, col: 1 }]);
+    find.mockReset().mockResolvedValue([]);
+  });
+
+  it("never expands a missing selection to a whole-file replacement", async () => {
+    const s = useStore.getState();
+    vi.mocked(api.replaceAll).mockClear();
+    s.updateFind({ open: true, query: "x", replacement: "y", inSelection: true });
+    await s.replaceAllMatches();
+    expect(api.replaceAll).not.toHaveBeenCalled();
+    expect(useStore.getState().error).toContain("Select");
+  });
+
+  it("checks the current selection before replacing a stale match", async () => {
+    const s = useStore.getState();
+    s.updateFind({ open: true, query: "x", replacement: "y", inSelection: true });
+    useStore.setState({
+      selectionRect: { x: 0, y: 0, width: 1, height: 2 },
+      find: { ...useStore.getState().find, matches: [{ row: 0, col: 2 }] },
+    });
+    vi.mocked(api.replaceAll).mockClear();
+    await s.replaceCurrent();
+    expect(api.replaceAll).not.toHaveBeenCalled();
+    expect(useStore.getState().find.matches).toEqual([]);
+  });
+
+  it("replaces just one physical cell with the same engine as Replace all", async () => {
+    const s = useStore.getState();
+    s.reorderColumns(2, 0);
+    s.updateFind({ open: true, query: "(?i)x", regex: true, replacement: "y", inSelection: true });
+    const selection = { x: 0, y: 0, width: 1, height: 3 };
+    useStore.setState({ selectionRect: selection });
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 0, col: 2 }]);
+    await s.runFind();
+    vi.mocked(api.replaceAll).mockResolvedValueOnce({ replaced: 1, meta: meta(1) });
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 1, col: 2 }]);
+    await s.replaceCurrent();
+    expect(api.replaceAll).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ selection: { x: 2, y: 0, width: 1, height: 1 } }),
+      "y",
+    );
+    expect(api.find).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ selection: { ...selection, x: 2 } }),
+    );
+    expect(useStore.getState().find.matches).toEqual([{ row: 1, col: 2 }]);
+  });
+
+  it("scopes search and replace to disjoint visible columns and never widens a single-hit replacement", async () => {
+    const s = useStore.getState();
+    s.reorderColumns(2, 0);
+    s.updateFind({ open: true, query: "x", replacement: "new", inSelection: true });
+    const selection = { x: 0, y: 3, width: 2, height: 4 };
+    useStore.setState({ selectionRect: selection });
+    const options = { selection, columns: [0, 2], expectedRevision: 1 };
+    vi.mocked(api.find).mockResolvedValueOnce({ stride: 3, cells: [9, 11, 12, 14] });
+    await s.runFind();
+    expect(api.find).toHaveBeenLastCalledWith(1, expect.objectContaining(options));
+    s.gotoMatch(-1);
+    expect(useStore.getState().find.index).toBe(3);
+    s.gotoMatch(2);
+    expect(useStore.getState().find.index).toBe(1);
+    vi.mocked(api.replaceAll).mockResolvedValueOnce({
+      replaced: 1,
+      meta: { ...meta(1), revision: 2 },
+    });
+    vi.mocked(api.find).mockResolvedValueOnce({ stride: 3, cells: [9, 12, 14] });
+    await s.replaceCurrent();
+    const calls = vi.mocked(api.replaceAll).mock.calls;
+    const single = calls[calls.length - 1][1];
+    expect(single.selection).toEqual({ x: 2, y: 3, width: 1, height: 1 });
+    expect(single.columns).toBeUndefined();
+    expect(single.expectedRevision).toBe(1);
+    expect(api.find).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ ...options, expectedRevision: 2 }),
+    );
+    expect(useStore.getState().find.index).toBe(1);
+    vi.mocked(api.replaceAll).mockResolvedValueOnce({
+      replaced: 3,
+      meta: { ...meta(1), revision: 3 },
+    });
+    await s.replaceAllMatches();
+    expect(api.replaceAll).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ ...options, expectedRevision: 2 }),
+      "new",
+    );
+  });
+
+  it("discards a search if the source revision or the selected column layout changes", async () => {
+    const s = useStore.getState();
+    s.updateFind({ open: true, query: "x", inSelection: true });
+    useStore.setState({ selectionRect: { x: 0, y: 1, width: 2, height: 1 } });
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 1, col: 0 }]);
+    const pending = s.runFind();
+    s.reorderColumns(2, 0);
+    await pending;
+    expect(useStore.getState().find.matches).toEqual([]);
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 1, col: 2 }]);
+    const next = s.runFind();
+    useStore.setState({ tabs: [{ ...meta(1), revision: 2 }] });
+    await next;
+    expect(useStore.getState().find.matches).toEqual([]);
+  });
+
+  it("does not apply a stale hit if an edit or column move changes its meaning", async () => {
+    const s = useStore.getState();
+    s.updateFind({ open: true, query: "x", inSelection: true });
+    useStore.setState({ selectionRect: { x: 0, y: 1, width: 2, height: 1 } });
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 1, col: 1 }]);
+    await s.runFind();
+    vi.mocked(api.replaceAll).mockClear();
+    s.reorderColumns(2, 0);
+    await s.replaceCurrent();
+    expect(api.replaceAll).not.toHaveBeenCalled();
+    vi.mocked(api.find).mockResolvedValueOnce([{ row: 1, col: 0 }]);
+    await s.runFind();
+    useStore.setState({ tabs: [{ ...meta(1), revision: 2 }] });
+    await s.replaceCurrent();
+    expect(api.replaceAll).not.toHaveBeenCalled();
+  });
+
   it("filter-builder contents do not leak between documents", () => {
     const s = useStore.getState();
     s.updateFilterSpec({
@@ -170,6 +441,186 @@ describe("per-document UI state (F08)", () => {
     useStore.getState().setActive(1);
     const specA = useStore.getState().filter.spec;
     expect(JSON.stringify(specA)).toContain("doc1-only");
+  });
+
+  it("requires discard confirmation when a command closes a dirty tab", async () => {
+    useStore.setState({ tabs: [{ ...meta(1), dirty: true }, meta(2)] });
+    vi.mocked(api.closeDocument).mockClear();
+    vi.mocked(ask).mockResolvedValueOnce(false);
+    await useStore.getState().closeTab(1);
+    expect(api.closeDocument).not.toHaveBeenCalled();
+    expect(useStore.getState().activeId).toBe(1);
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    await useStore.getState().closeTab(1);
+    expect(api.closeDocument).toHaveBeenCalledWith(1, 1);
+    expect(useStore.getState().activeId).toBe(2);
+  });
+
+  it("keeps a tab open when the backend rejects a stale close", async () => {
+    vi.mocked(api.closeDocument).mockRejectedValueOnce(new Error("document changed"));
+    await useStore.getState().closeTab(1);
+    expect(useStore.getState().activeId).toBe(1);
+    expect(useStore.getState().error).toContain("document changed");
+  });
+
+  it.each([1, 2])("checks for a record draft on close with tab %i active", async (active) => {
+    const s = useStore.getState();
+    s.setRecordDraftField(0, "pending");
+    s.setActive(active);
+    vi.mocked(api.closeDocument).mockClear();
+    vi.mocked(ask).mockResolvedValueOnce(false);
+    await s.closeTab(1);
+    expect(api.closeDocument).not.toHaveBeenCalled();
+    s.setActive(1);
+    expect(useStore.getState().record.draft).toEqual({ 0: "pending" });
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    await s.closeTab(1);
+    expect(api.closeDocument).toHaveBeenCalledWith(1, 1);
+  });
+
+  it("keeps a newer draft when the discard answer arrives late", async () => {
+    const s = useStore.getState();
+    s.setRecordDraftField(0, "first");
+    vi.mocked(api.closeDocument).mockClear();
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    const pending = s.closeTab(1);
+    s.setRecordDraftField(0, "second");
+    await pending;
+    expect(api.closeDocument).not.toHaveBeenCalled();
+    expect(useStore.getState().record.draft).toEqual({ 0: "second" });
+  });
+
+  it("waits for an inline edit before taking the file snapshot", async () => {
+    const s = useStore.getState();
+    let resolve!: (tab: DocumentMeta) => void;
+    vi.mocked(api.setCell).mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    vi.mocked(api.startSave).mockClear().mockRejectedValueOnce("cancelled");
+    const edit = s.setCell(0, 0, "new");
+    const save = s.saveActive(false);
+    const early = vi.mocked(api.startSave).mock.calls.length;
+    resolve({ ...meta(1), revision: 2, dirty: true });
+    await Promise.all([edit, save]);
+    expect(early).toBe(0);
+    expect(api.startSave).toHaveBeenCalledExactlyOnceWith(1, meta(1).path, expect.anything(), 2);
+  });
+
+  it("does not save or close while an inline edit is being rejected", async () => {
+    const s = useStore.getState();
+    vi.mocked(api.startSave).mockClear().mockRejectedValueOnce("cancelled");
+    vi.mocked(api.closeDocument).mockClear();
+    vi.mocked(api.setCell).mockRejectedValueOnce("invalid amount");
+    await Promise.all([s.setCell(0, 0, "invalid"), s.saveActive(false), s.closeTab(1)]);
+    expect(api.startSave).not.toHaveBeenCalled();
+    expect(api.closeDocument).not.toHaveBeenCalled();
+    expect(useStore.getState().error).toBe("invalid amount");
+    vi.mocked(api.startSave).mockReset();
+  });
+
+  it("saves a background record draft to its own file before quitting", async () => {
+    destroy.mockClear();
+    const s = useStore.getState();
+    s.setRecordRow(5);
+    s.setRecordDraftField(2, "pending");
+    s.setActive(2);
+    vi.mocked(api.saveRecordDraft).mockResolvedValueOnce({ ...meta(1), revision: 2, dirty: true });
+    vi.mocked(api.startSave).mockResolvedValueOnce(913);
+    vi.mocked(api.getMeta).mockResolvedValueOnce({ ...meta(1), revision: 2 });
+    const quit = s.confirmQuit("save");
+    await s.handleJobFinished({ jobId: 913, docId: 1, kind: "save", status: "done", error: null });
+    await quit;
+    expect(api.saveRecordDraft).toHaveBeenCalledWith(1, 5, [{ col: 2, value: "pending" }], 1);
+    expect(api.startSave).toHaveBeenCalledWith(1, meta(1).path, expect.anything(), 2);
+    expect(useStore.getState().uiStates[1].record.draftRevision).toBeNull();
+    expect(useStore.getState().activeId).toBe(2);
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an invalid draft during Save and Save All instead of writing the old contents", async () => {
+    destroy.mockClear();
+    const s = useStore.getState();
+    s.setRecordDraftField(0, "invalid");
+    vi.mocked(api.startSave).mockClear();
+    vi.mocked(api.saveRecordDraft).mockRejectedValue(new Error("invalid amount"));
+    await s.saveActive(false);
+    expect(useStore.getState().error).toContain("invalid amount");
+    await s.confirmQuit("save");
+    expect(api.startSave).not.toHaveBeenCalled();
+    expect(destroy).not.toHaveBeenCalled();
+    expect(useStore.getState().record.draft).toEqual({ 0: "invalid" });
+  });
+
+  it("does not reload over a record draft on another tab", async () => {
+    const s = useStore.getState();
+    s.setRecordDraftField(0, "pending");
+    s.setActive(2);
+    vi.mocked(api.applyReparse).mockClear();
+    const change = { changed: true, exists: true, disk: null, stored: null };
+    useStore.setState({ externalPrompt: { docId: 1, change } });
+    await s.resolveExternalPrompt("reload");
+    expect(api.applyReparse).not.toHaveBeenCalled();
+    expect(useStore.getState().externalPrompt?.docId).toBe(1);
+    useStore.setState({ externalPrompt: null });
+  });
+
+  it("does not quit after saving a snapshot that has since changed", async () => {
+    destroy.mockClear();
+    useStore.setState({ tabs: [{ ...meta(1), dirty: true }], quitPromptOpen: true });
+    vi.mocked(api.startSave).mockResolvedValueOnce(902);
+    vi.mocked(api.getMeta).mockResolvedValueOnce({ ...meta(1), revision: 2, dirty: true });
+    const quit = useStore.getState().confirmQuit("save");
+    await useStore.getState().handleJobFinished({
+      jobId: 902,
+      docId: 1,
+      kind: "save",
+      status: "done",
+      error: null,
+    });
+    await quit;
+    expect(destroy).not.toHaveBeenCalled();
+    expect(useStore.getState().tabs[0].dirty).toBe(true);
+    expect(useStore.getState().error).toContain("Quit cancelled");
+  });
+
+  it("respects Cancel even when a Save All request finishes after reopening the prompt", async () => {
+    destroy.mockClear();
+    const s = useStore.getState();
+    useStore.setState({ tabs: [{ ...meta(1), dirty: true }], quitPromptOpen: true });
+    vi.mocked(api.startSave).mockResolvedValueOnce(914);
+    vi.mocked(api.getMeta).mockResolvedValueOnce(meta(1));
+    const quit = s.confirmQuit("save");
+    s.setQuitPromptOpen(false);
+    s.setQuitPromptOpen(true);
+    await s.handleJobFinished({ jobId: 914, docId: 1, kind: "save", status: "done", error: null });
+    await quit;
+    expect(destroy).not.toHaveBeenCalled();
+    expect(useStore.getState().quitPromptOpen).toBe(true);
+    expect(useStore.getState().tabs[0].dirty).toBe(false);
+    s.setQuitPromptOpen(false);
+  });
+
+  it("clears grid edit marks after saving and only quits if every tab is clean", async () => {
+    destroy.mockClear();
+    useStore.setState({ tabs: [{ ...meta(1), dirty: true }, meta(2)], quitPromptOpen: true });
+    vi.mocked(api.startSave).mockResolvedValueOnce(903);
+    vi.mocked(api.getMeta).mockResolvedValueOnce(meta(1));
+    const s = useStore.getState();
+    const quit = s.confirmQuit("save");
+    useStore.setState({ tabs: [s.tabs[0], { ...meta(2), dirty: true }] });
+    await s.handleJobFinished({ jobId: 903, docId: 1, kind: "save", status: "done", error: null });
+    await quit;
+    expect(destroy).not.toHaveBeenCalled();
+    expect(useStore.getState().dataVersion).toBeGreaterThan(s.dataVersion);
+    expect(useStore.getState().error).toContain("Quit cancelled");
+    vi.mocked(api.startSave).mockResolvedValueOnce(904);
+    vi.mocked(api.getMeta).mockResolvedValueOnce(meta(2));
+    const retry = s.confirmQuit("save");
+    await s.handleJobFinished({ jobId: 904, docId: 2, kind: "save", status: "done", error: null });
+    await retry;
+    expect(destroy).toHaveBeenCalledTimes(1);
   });
 
   it("closing a tab removes its transient state", async () => {
@@ -633,6 +1084,44 @@ describe("annotation persistence: sidecar vs project (F40)", () => {
     expect(api.annotationsSaveSidecar).toHaveBeenCalledWith(1, "C:/data/doc-1.csv");
   });
 
+  it("reports a failed note write and keeps the in-memory changes available", async () => {
+    vi.mocked(api.annotationsSaveSidecar).mockRejectedValueOnce(new Error("read-only directory"));
+    vi.mocked(api.annotationsView).mockResolvedValueOnce(annView(1));
+    const ok = await useStore.getState().applyRowMarks([0], { star: true });
+    expect(ok).toBe(false);
+    expect(useStore.getState().error).toContain("read-only directory");
+    expect(useStore.getState().annotationsView?.annotationsRevision).toBe(1);
+  });
+
+  it("does not replace a project section when collecting annotations fails", async () => {
+    useStore.setState({ project: project(), projectAnnotationsDirty: true });
+    vi.mocked(api.getFileFingerprint).mockResolvedValueOnce(null);
+    vi.mocked(api.annotationsGetExport).mockRejectedValueOnce(new Error("unavailable notes"));
+    vi.mocked(api.projectGet).mockResolvedValue({ meta: project(), sections: {} });
+    expect(await useStore.getState().projectSave()).toBe(false);
+    expect(api.projectSetSection).not.toHaveBeenCalled();
+    expect(api.projectSave).not.toHaveBeenCalled();
+    expect(useStore.getState().projectAnnotationsDirty).toBe(true);
+    expect(useStore.getState().error).toContain("unavailable notes");
+  });
+
+  it("passes the revisions captured by the tag preview instead of the latest document revision", async () => {
+    const target = { type: "existingColumn", column: 0 } as const;
+    const preview = {
+      revision: 1,
+      annotationsRevision: 7,
+      tag: "green",
+      rowsAffected: 2,
+      ambiguousSkipped: 0,
+      orphanedSkipped: 0,
+      sample: [],
+    };
+    useStore.setState({ tabs: [{ ...meta(1), revision: 2 }] });
+    vi.mocked(api.applyTagToColumn).mockRejectedValueOnce("stale revision");
+    expect(await useStore.getState().applyTagToColumn(preview, target)).toBe(false);
+    expect(api.applyTagToColumn).toHaveBeenCalledWith(1, "green", target, 1, 7);
+  });
+
   it("does NOT touch the sidecar on an edit when a project IS open", async () => {
     useStore.setState({ project: project() });
     const ok = await useStore.getState().applyRowMarks([0], { star: true });
@@ -858,6 +1347,16 @@ describe("database export preview invalidation (F35)", () => {
     // fire into a later test.
     useStore.getState().closeDbExport();
   });
+
+  it.each([{ table: "new_table" }, { path: "/tmp/another.sqlite" }, { mode: "append" as const }])(
+    "requires fresh replacement consent when the target changes (%o)",
+    (patch) => {
+      const form = exportForm({ mode: "replace", confirmReplace: true });
+      useStore.setState({ dbExport: exportState({ form }) });
+      useStore.getState().patchDbExportForm(patch);
+      expect(useStore.getState().dbExport?.form.confirmReplace).toBe(false);
+    },
+  );
 
   it("clears an existing preview synchronously so Export cannot run against a changed form", () => {
     // A clean preview is present (Export would be enabled)…

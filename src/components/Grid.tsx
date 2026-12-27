@@ -2,7 +2,9 @@ import {
   CompactSelection,
   DataEditor,
   GridCellKind,
+  TextCellEntry,
   type CellClickedEventArgs,
+  type DataEditorProps,
   type DataEditorRef,
   type EditableGridCell,
   type GridCell,
@@ -10,13 +12,18 @@ import {
   type GridMouseEventArgs,
   type GridSelection,
   type Item,
+  type ProvideEditorComponent,
   type Rectangle,
   type Theme,
 } from "@glideapps/glide-data-grid";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { buildRecordIndex, cellNoteColumns } from "../lib/annotations";
+import { shortcutCommand } from "../lib/commandDefs";
+import { resolveCopyTarget } from "../lib/copyTarget";
 import { SENSITIVITY_LABELS } from "../lib/dictionary";
+import { matchAt } from "../lib/find";
 import { indicesToRanges } from "../lib/gridSelection";
 import {
   darkGridTheme,
@@ -28,7 +35,7 @@ import { highlightAccent } from "../lib/highlight";
 import { formatCellValue, isNumericType } from "../lib/schema";
 import * as api from "../lib/tauri";
 import { physicalToDisplay, projectColumns } from "../lib/viewProjection";
-import { useStore } from "../store/useStore";
+import { currentFindMatches, useStore } from "../store/useStore";
 import type {
   CellExplanation,
   ColumnKind,
@@ -42,7 +49,11 @@ import type {
 } from "../types";
 import { ColumnMenu, type ColumnMenuState } from "./ColumnMenu";
 
-const PAGE = 200;
+const MAX_PAGE_ROWS = 200;
+// Each IPC response contains every physical column, including hidden ones.
+// Keep pages smaller on wide sheets, with at least 16 rows per round trip.
+const PAGE_CELLS = 32_768;
+const MIN_PAGE_ROWS = 16;
 const DEFAULT_COL_WIDTH = 160;
 /** Grid row heights: default, and taller when wrap text (F12) is on. */
 const ROW_HEIGHT = 34;
@@ -60,7 +71,7 @@ const AUTOFIT_PADDING = 26;
 const DECLARED = "#8b5cf6"; // violet-500: "this type was declared, not guessed"
 
 const glyph = (body: (stroke: string) => string) => (p: { fgColor: string }) =>
-  `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body(
+  `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body(
     p.fgColor,
   )}</svg>`;
 
@@ -129,6 +140,91 @@ interface GridProps {
   dark: boolean;
 }
 
+// Glide's text stays inside the overlay until onFinishedEditing fires.
+// A file or tab shortcut must wait for that edit before acting on the tab.
+const InlineEditor: ProvideEditorComponent<GridCell> = ({
+  value,
+  isHighlighted,
+  validatedSelection,
+  onChange,
+  onFinishedEditing,
+}) => {
+  if (value.kind !== GridCellKind.Text) return null;
+  return (
+    <TextCellEntry
+      autoFocus
+      altNewline
+      highlight={isHighlighted}
+      validatedSelection={validatedSelection}
+      style={value.allowWrapping ? { padding: "3px 8.5px" } : undefined}
+      value={value.data}
+      onChange={(e) => onChange({ ...value, data: e.target.value })}
+      onKeyDown={async (e) => {
+        const command = shortcutCommand(e.nativeEvent);
+        if (!command?.allowInEditable || command.unavailableReason?.()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        const state = useStore.getState();
+        const id = state.activeId;
+        if (id == null) return;
+        onFinishedEditing(value);
+        const pending = state.pendingCellEdits(id);
+        if (pending && !(await pending)) return;
+        if (useStore.getState().activeId === id) command.run();
+      }}
+    />
+  );
+};
+
+const provideEditor: DataEditorProps["provideEditor"] = (cell) =>
+  cell.kind === GridCellKind.Text && !cell.readonly
+    ? { editor: InlineEditor, disablePadding: cell.allowWrapping }
+    : undefined;
+
+// IPC calls cannot be cancelled. Keep two pages in flight per layer (row data
+// and highlights), replacing queued work on every viewport change. Each start
+// creates a generation so late replies cannot refill an invalidated cache.
+function pageLoader(
+  cached: (page: number) => boolean,
+  load: (page: number, current: () => boolean) => Promise<void>,
+) {
+  let inFlight: Set<number> | undefined;
+  let active = 0;
+  let wanted: number[] = [];
+  let queued: number[] = [];
+  const pump = () => {
+    while (inFlight && active < 2 && queued.length) {
+      const generation = inFlight;
+      const page = queued.shift()!;
+      generation.add(page);
+      active++;
+      void load(page, () => generation === inFlight && wanted.includes(page)).finally(() => {
+        generation.delete(page);
+        active--;
+        pump();
+      });
+    }
+  };
+  const request = (pages: number[]) => {
+    if (!inFlight) return;
+    wanted = pages;
+    queued = pages.filter((page) => !inFlight?.has(page) && !cached(page));
+    pump();
+  };
+  return {
+    request,
+    start(pages: number[]) {
+      inFlight = new Set();
+      request(pages);
+      return () => {
+        inFlight = undefined;
+        queued = [];
+      };
+    },
+  };
+}
+
 export function Grid({ meta, dataVersion, dark }: GridProps) {
   const gridRef = useRef<DataEditorRef>(null);
   const rowCache = useRef<Map<number, string[]>>(new Map());
@@ -136,30 +232,30 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
   // F40: DISPLAY row -> absolute record number, fetched alongside each page so
   // annotation gutter indicators land on the correct rows under sort/filter.
   const recordCache = useRef<Map<number, number | null>>(new Map());
-  const inFlight = useRef<Set<number>>(new Set());
   const visibleRegion = useRef<Rectangle | null>(null);
-  // F42: winning decoration per painted cell, keyed by `${displayRow}:${physCol}`
+  // F42: winning decoration per painted cell, grouped by display row
   // (highlight_window returns display rows and PHYSICAL columns). Fetched per
   // page like row data and invalidated on data / rule changes.
-  const highlightCache = useRef<Map<string, PaintedCell>>(new Map());
+  const highlightCache = useRef<Map<number, Map<number, PaintedCell>>>(new Map());
   const highlightPages = useRef<Set<number>>(new Set());
-  const highlightInFlight = useRef<Set<number>>(new Set());
-  // Bumped on every decoration-cache invalidation (data OR rule change); an
-  // in-flight highlight fetch from a prior generation must not write into the
-  // cleared cache. Separate from `generation` because a rule edit invalidates
-  // decorations without touching row data.
-  const highlightGen = useRef(0);
-  // Bumped on every cache invalidation; an in-flight fetch from a previous
-  // generation must not write its (now-stale) rows into the cleared cache.
-  const generation = useRef(0);
 
   // Latest values for use inside stable callbacks.
   const docId = meta.id;
   const colCount = meta.colCount;
+  const pageSize = Math.max(
+    MIN_PAGE_ROWS,
+    Math.min(MAX_PAGE_ROWS, Math.floor(PAGE_CELLS / Math.max(1, colCount))),
+  );
+  // Document::display_to_abs is the identity unless a row view is active.
+  const mappedRows = meta.filtered || !!meta.viewSorted;
+  const recordForRow = useCallback(
+    (row: number) => (mappedRows ? (recordCache.current.get(row) ?? null) : row),
+    [mappedRows],
+  );
   const docIdRef = useRef(docId);
-  const colCountRef = useRef(colCount);
+  const rowCountRef = useRef(meta.rowCount);
   docIdRef.current = docId;
-  colCountRef.current = colCount;
+  rowCountRef.current = meta.rowCount;
 
   const [selection, setSelectionState] = useState<GridSelection>({
     columns: CompactSelection.empty(),
@@ -188,15 +284,15 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
     y: number;
   } | null>(null);
 
-  const findMatches = useStore((s) => s.find.matches);
+  const findMatches = useStore(currentFindMatches);
   const findIndex = useStore((s) => s.find.index);
+  const findTarget = useStore((s) => (currentFindMatches(s) ? s.find.reveal : undefined));
   // Per-document UI state (F08), saved/restored by the store on tab switches.
   const colWidths = useStore((s) => s.columnWidths);
   const setColumnWidth = useStore((s) => s.setColumnWidth);
   const resetColumnWidths = useStore((s) => s.resetColumnWidths);
   const frozenCols = useStore((s) => s.frozenColumnCount);
   const setScrollPosition = useStore((s) => s.setScrollPosition);
-  const summaries = useStore((s) => (s.summariesDocId === docId ? s.summaries : null));
   const jumpTarget = useStore((s) => s.jumpTarget);
   // F12: column layout (hidden/pinned/order by stable ID), wrap, auto-fit.
   const columnLayout = useStore((s) => s.columnLayout);
@@ -205,9 +301,8 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
   // F42: bumped whenever the active document's highlight rules change; the
   // number of active rules gates whether we fetch decorations at all.
   const highlightVersion = useStore((s) => s.highlightVersion);
-  const highlightRuleCount = useStore((s) => s.highlight.rules.length);
-  const highlightRuleCountRef = useRef(highlightRuleCount);
-  highlightRuleCountRef.current = highlightRuleCount;
+  const highlightRules = useStore((s) => s.highlight.rules);
+  const highlightEnabled = highlightRules.some((rule) => rule.enabled);
   // F42: analysis-backed highlight conditions read the diagnostics (F02),
   // cross-column (F27) and outlier (F30) reports. A completed/updated scan moves
   // the report's revision WITHOUT bumping `dataVersion` or `highlightVersion`,
@@ -218,14 +313,38 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
   const crossvalRevision = useStore((s) => s.crossval.report?.revision ?? -1);
   const outlierRevision = useStore((s) => s.outlier.report?.revision ?? -1);
 
-  // Detected type per column (defaults to text until summaries load).
-  const columnKinds = useMemo<ColumnKind[]>(() => {
-    const kinds: ColumnKind[] = new Array(colCount).fill("text");
-    if (summaries) {
-      for (const cs of summaries) if (cs.column < colCount) kinds[cs.column] = cs.kind;
-    }
-    return kinds;
-  }, [summaries, colCount]);
+  // The grid only needs types. Exact distinct counts and aggregates are
+  // computed when the user opens Column summaries.
+  const [detected, setDetected] = useState<{
+    id: number;
+    revision: number;
+    kinds: ColumnKind[];
+  } | null>(null);
+  const columnKinds =
+    detected?.id === docId &&
+    detected.revision === meta.revision &&
+    detected.kinds.length === colCount
+      ? detected.kinds
+      : null;
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => {
+      void api.columnKinds(docId, meta.revision).then(
+        (kinds) => {
+          if (active) setDetected({ id: docId, revision: meta.revision, kinds });
+        },
+        (error) => {
+          if (!active) return;
+          setDetected(null);
+          useStore.getState().setError(String(error));
+        },
+      );
+    }, 150);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [docId, meta.revision]);
 
   // F31: the active document's declared schema, by physical column. A declared
   // logical type wins the header badge over detection and drives display-only
@@ -304,6 +423,13 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
   );
   const projectionRef = useRef(projection);
   projectionRef.current = projection;
+  const displayCount = projection.physical.length;
+  const effectiveFreeze = Math.min(
+    projection.frozen > 0 ? projection.frozen : frozenCols,
+    Math.max(0, displayCount - 1),
+  );
+  const freezeRef = useRef(effectiveFreeze);
+  freezeRef.current = effectiveFreeze;
 
   const columns = useMemo<GridColumn[]>(
     () =>
@@ -317,7 +443,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
           // Declared logical type wins over the detected-kind badge (F31).
           icon: schema
             ? iconForLogicalType(schema.logicalType)
-            : iconForKind(columnKinds[phys] ?? "text"),
+            : iconForKind(columnKinds?.[phys] ?? "text"),
         };
       }),
     [meta.headers, meta.columnIds, colWidths, columnKinds, columnSchemas, projection],
@@ -325,159 +451,127 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
 
   // ----- windowed data fetching ------------------------------------------
 
-  const loadPage = useCallback(async (page: number) => {
-    const id = docIdRef.current;
-    const gen = generation.current;
-    const startRow = page * PAGE;
-    if (inFlight.current.has(page) || rowCache.current.has(startRow)) return;
-    inFlight.current.add(page);
-    try {
-      // Fetch the row data and the display->record map together (F40): the
-      // latter lets annotation indicators track the current sort/filter.
-      const [resp, records] = await Promise.all([
-        api.getRows(id, startRow, PAGE),
-        api.displayRecords(id, startRow, PAGE),
-      ]);
-      // The document was invalidated while this fetch was in flight — drop it.
-      if (gen !== generation.current) return;
-      for (let i = 0; i < resp.rows.length; i++) {
-        rowCache.current.set(resp.start + i, resp.rows[i]);
-        dirtyCache.current.set(resp.start + i, resp.dirty[i]);
-      }
-      for (let i = 0; i < records.length; i++) {
-        recordCache.current.set(startRow + i, records[i]);
-      }
-      const updates: { cell: Item }[] = [];
-      // Repaints happen in DISPLAY coordinates (the projection's width).
-      const cols = projectionRef.current.physical.length;
-      for (let i = 0; i < resp.rows.length; i++) {
-        const r = resp.start + i;
-        for (let c = 0; c < cols; c++) updates.push({ cell: [c, r] });
-      }
-      gridRef.current?.updateCells(updates);
-    } catch (e) {
-      useStore.getState().setError(String(e));
-    } finally {
-      inFlight.current.delete(page);
+  // Visible pages first, then a neighboring page in either direction.
+  const viewportPages = useCallback(() => {
+    const region = visibleRegion.current;
+    const last = Math.ceil(rowCountRef.current / pageSize) - 1;
+    if (last < 0) return [];
+    if (!region) return [0];
+    const firstVisible = Math.max(0, Math.floor(region.y / pageSize));
+    const lastVisible = Math.min(
+      last,
+      Math.floor((region.y + Math.max(1, region.height) - 1) / pageSize),
+    );
+    if (firstVisible > lastVisible) return [];
+    const pages: number[] = [];
+    for (let p = firstVisible; p <= lastVisible; p++) pages.push(p);
+    if (lastVisible < last) pages.push(lastVisible + 1);
+    if (firstVisible > 0) pages.push(firstVisible - 1);
+    return pages;
+  }, [pageSize]);
+
+  const repaint = useCallback((start: number, count: number) => {
+    const region = visibleRegion.current;
+    const width = projectionRef.current.physical.length;
+    const from = Math.max(start, region?.y ?? 0);
+    const end = Math.min(
+      start + count,
+      rowCountRef.current,
+      region ? region.y + region.height : MAX_PAGE_ROWS,
+    );
+    const left = Math.max(0, region?.x ?? 0);
+    const right = Math.min(width, left + (region?.width ?? 32));
+    const updates: { cell: Item }[] = [];
+    for (let r = from; r < end; r++) {
+      for (let c = 0; c < Math.min(left, freezeRef.current); c++) updates.push({ cell: [c, r] });
+      for (let c = left; c < right; c++) updates.push({ cell: [c, r] });
     }
+    if (updates.length) gridRef.current?.updateCells(updates);
   }, []);
 
-  const loadRange = useCallback(
-    (startRow: number, rowCount: number) => {
-      const firstPage = Math.max(0, Math.floor(startRow / PAGE));
-      // -1 so an exact-multiple range doesn't pull in the page just past it.
-      const lastPage = Math.floor((startRow + Math.max(1, rowCount) - 1) / PAGE);
-      for (let p = firstPage; p <= lastPage; p++) void loadPage(p);
-    },
-    [loadPage],
+  const rows = useMemo(
+    () =>
+      pageLoader(
+        (page) => rowCache.current.has(page * pageSize),
+        async (page, current) => {
+          const start = page * pageSize;
+          try {
+            const resp = await api.getRows(docId, start, pageSize);
+            if (!current()) return;
+            for (let i = 0; i < resp.rows.length; i++) {
+              rowCache.current.set(resp.start + i, resp.rows[i]);
+              if (resp.dirty.length) dirtyCache.current.set(resp.start + i, resp.dirty[i]);
+              if (resp.records) recordCache.current.set(resp.start + i, resp.records[i]);
+            }
+            repaint(resp.start, resp.rows.length);
+          } catch (e) {
+            if (current()) useStore.getState().setError(String(e));
+          }
+        },
+      ),
+    [docId, pageSize, repaint],
   );
 
-  // ----- windowed highlight decorations (F42) -----------------------------
-
-  // Fetch one page's worth of highlight decorations. Rides the same paging as
-  // row data so a million-row scroll only ever transfers the visible window,
-  // priority-flattened server-side (no per-cell IPC). Skipped entirely when the
-  // document has no rules.
-  const loadHighlightPage = useCallback(async (page: number) => {
-    if (highlightRuleCountRef.current === 0) return;
-    const id = docIdRef.current;
-    const gen = highlightGen.current;
-    if (highlightInFlight.current.has(page) || highlightPages.current.has(page)) return;
-    highlightInFlight.current.add(page);
-    try {
-      const win = await api.highlightWindow(id, page * PAGE, PAGE);
-      // Dropped if the doc / rules changed while this fetch was in flight.
-      if (gen !== highlightGen.current) return;
-      for (const cell of win.cells) highlightCache.current.set(`${cell.row}:${cell.col}`, cell);
-      highlightPages.current.add(page);
-      // Repaint the whole page's rows so getCellContent re-runs and picks up
-      // (or clears) decorations, in DISPLAY coordinates.
-      const cols = projectionRef.current.physical.length;
-      const updates: { cell: Item }[] = [];
-      for (let r = page * PAGE; r < page * PAGE + PAGE; r++) {
-        for (let c = 0; c < cols; c++) updates.push({ cell: [c, r] });
-      }
-      gridRef.current?.updateCells(updates);
-    } catch {
-      // Highlighting is best-effort decoration; a failure just leaves cells
-      // undecorated rather than surfacing an error over the grid.
-    } finally {
-      highlightInFlight.current.delete(page);
-    }
-  }, []);
-
-  const loadHighlightRange = useCallback(
-    (startRow: number, rowCount: number) => {
-      const firstPage = Math.max(0, Math.floor(startRow / PAGE));
-      const lastPage = Math.floor((startRow + Math.max(1, rowCount) - 1) / PAGE);
-      for (let p = firstPage; p <= lastPage; p++) void loadHighlightPage(p);
-    },
-    [loadHighlightPage],
-  );
-
-  // Invalidate the decoration cache when the document, its data, its rule set,
-  // OR any non-data highlight input changes, then refetch the visible window. A
-  // rule edit bumps only `highlightVersion`, so unrelated data stays cached (the
-  // row cache is untouched here — only the decorations are recomputed). The
-  // extra deps cover conditions whose results change while the visible page
-  // stays cached: F40 annotation edits (annotationsRevision), the analysis
-  // reports (diagnostics/cross-column/outlier revisions) and changed-since-save
-  // after a save clears the dirty set (`meta.dirty` flips false).
   useEffect(() => {
-    highlightGen.current += 1;
+    rowCache.current.clear();
+    dirtyCache.current.clear();
+    recordCache.current.clear();
+    return rows.start(viewportPages());
+  }, [rows, dataVersion, viewportPages]);
+
+  const highlights = useMemo(
+    () =>
+      pageLoader(
+        (page) => highlightPages.current.has(page),
+        async (page, current) => {
+          const start = page * pageSize;
+          try {
+            const win = await api.highlightWindow(docId, start, pageSize);
+            if (!current()) return;
+            for (const cell of win.cells) {
+              let row = highlightCache.current.get(cell.row);
+              if (!row) {
+                row = new Map();
+                highlightCache.current.set(cell.row, row);
+              }
+              row.set(cell.col, cell);
+            }
+            highlightPages.current.add(page);
+            // Late row data already repaints the page with the new decorations.
+            if (win.cells.length && rowCache.current.has(start)) repaint(start, pageSize);
+          } catch {
+            // Highlighting is best-effort. Leave cells undecorated on failure.
+          }
+        },
+      ),
+    [docId, pageSize, repaint],
+  );
+
+  // Rules, annotations, report results and changed-since-save can each
+  // invalidate decorations independently of the row data.
+  useEffect(() => {
+    const hadHighlights = highlightCache.current.size > 0;
     highlightCache.current.clear();
     highlightPages.current.clear();
-    highlightInFlight.current.clear();
-    const region = visibleRegion.current;
-    const start = region ? Math.max(0, region.y - PAGE) : 0;
-    const count = region ? region.height + 2 * PAGE : PAGE;
-    if (highlightRuleCount > 0) {
-      loadHighlightRange(start, count);
-    } else {
-      // Rules cleared: repaint the visible rows so any lingering tint is gone.
-      const cols = projectionRef.current.physical.length;
-      const updates: { cell: Item }[] = [];
-      const from = region ? Math.max(0, region.y) : 0;
-      const to = region ? region.y + region.height : PAGE;
-      for (let r = from; r < to; r++) for (let c = 0; c < cols; c++) updates.push({ cell: [c, r] });
-      if (updates.length > 0) gridRef.current?.updateCells(updates);
-    }
-    // `generation` is bumped by the row-cache invalidation effect below on the
-    // same [docId, dataVersion] change, so an in-flight highlight fetch from a
-    // prior generation is dropped there too.
+    if (hadHighlights) repaint(0, rowCountRef.current);
+    if (highlightEnabled) return highlights.start(viewportPages());
   }, [
-    docId,
+    highlights,
     dataVersion,
     highlightVersion,
-    highlightRuleCount,
+    highlightEnabled,
+    highlightRules.length,
     annotationsRevision,
     diagnosticsRevision,
     crossvalRevision,
     outlierRevision,
     meta.dirty,
-    loadHighlightRange,
+    viewportPages,
+    repaint,
   ]);
 
-  // Invalidate the cache when the document or its data changes structurally,
-  // then refetch the visible window (loadPage's `updateCells` repaints them).
+  // Refresh declared badges and display formatting after structural edits.
   useEffect(() => {
-    generation.current += 1;
-    rowCache.current.clear();
-    dirtyCache.current.clear();
-    recordCache.current.clear();
-    inFlight.current.clear();
-    const region = visibleRegion.current;
-    const start = region ? Math.max(0, region.y - PAGE) : 0;
-    const count = region ? region.height + 2 * PAGE : PAGE;
-    loadRange(start, count);
-  }, [docId, dataVersion, loadRange]);
-
-  // (Re)detect column types + summaries whenever the document changes
-  // structurally. Debounced in the store; results drive header badges,
-  // numeric alignment, and the summaries panel. The F31 schema is refetched
-  // alongside so declared badges + display formatting track structural edits.
-  useEffect(() => {
-    useStore.getState().loadSummaries();
     void useStore.getState().loadSchema();
     // F38: refetch the dictionary alongside so header tooltips (display name /
     // description / unit / sensitivity) track renames and structural edits.
@@ -492,13 +586,34 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
 
   const onVisibleRegionChanged = useCallback(
     (range: Rectangle) => {
+      const prior = visibleRegion.current;
       visibleRegion.current = range;
-      loadRange(Math.max(0, range.y - PAGE), range.height + 2 * PAGE);
-      loadHighlightRange(Math.max(0, range.y - PAGE), range.height + 2 * PAGE);
-      // Persist (debounced) so the position survives tab switches (F08).
-      setScrollPosition(Math.max(0, range.y), Math.max(0, range.x));
+      const pages = viewportPages();
+      if (
+        !prior ||
+        Math.floor(prior.y / pageSize) !== Math.floor(range.y / pageSize) ||
+        Math.floor((prior.y + prior.height - 1) / pageSize) !==
+          Math.floor((range.y + range.height - 1) / pageSize)
+      ) {
+        for (const row of rowCache.current.keys()) {
+          if (pages.includes(Math.floor(row / pageSize))) continue;
+          rowCache.current.delete(row);
+          dirtyCache.current.delete(row);
+          recordCache.current.delete(row);
+        }
+        for (const page of highlightPages.current) {
+          if (pages.includes(page)) continue;
+          highlightPages.current.delete(page);
+          for (let i = 0; i < pageSize; i++) highlightCache.current.delete(page * pageSize + i);
+        }
+      }
+      rows.request(pages);
+      highlights.request(pages);
+      if (prior?.x !== range.x || prior.y !== range.y) {
+        setScrollPosition(Math.max(0, range.y), Math.max(0, range.x));
+      }
     },
-    [loadRange, loadHighlightRange, setScrollPosition],
+    [rows, highlights, pageSize, setScrollPosition, viewportPages],
   );
 
   // Column widths are keyed by position, so reset them when THIS document's
@@ -551,20 +666,20 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
     // document switches, not on every scroll/selection change.
   }, [docId]);
 
-  // Copy/fill must read the FULL selected range from the backend, not the
+  // Copy must read the FULL selected range from the backend, not the
   // windowed cache (off-screen rows aren't cached and would copy as blanks).
   // Columns pass through the projection, so copies respect the view order.
   const getCellsForSelection = useCallback((sel: Rectangle) => {
     const id = docIdRef.current;
+    const physical = projectionRef.current.physical;
     return async (): Promise<readonly (readonly GridCell[])[]> => {
       const resp = await api.getRows(id, sel.y, sel.height);
-      const physical = projectionRef.current.physical;
       const out: GridCell[][] = [];
       for (let r = 0; r < sel.height; r++) {
         const rowData = resp.rows[r];
         const cells: GridCell[] = [];
         for (let c = sel.x; c < sel.x + sel.width; c++) {
-          const value = rowData?.[physical[c] ?? c] ?? "";
+          const value = rowData?.[physical[c]] ?? "";
           cells.push({
             kind: GridCellKind.Text,
             data: value,
@@ -582,7 +697,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
 
   // Indexed read-only documents (F10): cells render but never open an editor,
   // and paste/fill are inert (the backend refuses them anyway).
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
 
   const getCellContent = useCallback(
     ([col, row]: Item): GridCell => {
@@ -599,11 +714,11 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
       // declared logical type over heuristic detection.
       const schema = columnSchemas[phys];
       const displayData = schema ? formatCellValue(schema, value) : value;
-      const numeric = schema ? isNumericType(schema.logicalType) : columnKinds[phys] === "number";
+      const numeric = schema ? isNumericType(schema.logicalType) : columnKinds?.[phys] === "number";
       // F42: a highlight decoration (theme-aware tone tint + text style) wins
       // the cell background over the plain dirty wash; a dirty cell with no
       // decoration keeps the unsaved tint.
-      const painted = highlightCache.current.get(`${row}:${phys}`);
+      const painted = highlightCache.current.get(row)?.get(phys);
       const themeOverride = painted
         ? highlightCellOverride(painted.decoration, dark)
         : isDirty
@@ -627,7 +742,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
 
   const onCellEdited = useCallback(
     ([col, row]: Item, newValue: EditableGridCell) => {
-      if (readOnly) return;
+      if (readOnly || useStore.getState().activeId !== docId) return;
       if (newValue.kind !== GridCellKind.Text) return;
       const value = newValue.data;
       // The backend expects the PHYSICAL column (rows are display-space and
@@ -635,25 +750,73 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
       // sorted/filtered, reordered view lands on the correct source cell.
       const phys = projectionRef.current.physical[col] ?? col;
       const rowData = rowCache.current.get(row);
-      if (rowData) rowData[phys] = value;
-      const dirtyRow = dirtyCache.current.get(row);
-      if (dirtyRow) dirtyRow[phys] = true;
+      if (rowData) {
+        rowData[phys] = value;
+        // Clean pages have no flag matrix. Allocate just the edited row.
+        const dirtyRow = dirtyCache.current.get(row) ?? [];
+        dirtyRow[phys] = true;
+        dirtyCache.current.set(row, dirtyRow);
+      }
       gridRef.current?.updateCells([{ cell: [col, row] }]);
       void useStore.getState().setCell(row, phys, value);
     },
-    [readOnly],
+    [readOnly, docId],
   );
+
+  // The built-in fill fetches a pattern, expands it in JS, then sends each
+  // value back. A one-cell fill even falls through to ordinary inline editing.
+  // Keep it atomic and revision-checked, including while a save is pending.
+  const onFillPattern: DataEditorProps["onFillPattern"] = (event) => {
+    event.preventDefault();
+    const state = useStore.getState();
+    if (readOnly || state.activeId !== docId) return;
+    const { patternSource, fillDestination } = event;
+    const { x, width } = fillDestination;
+    const columns = projection.physical.slice(x, x + width);
+    void state
+      .trackEdit(
+        docId,
+        api.fillPattern(docId, patternSource, fillDestination, columns, meta.revision),
+      )
+      .then((updated) => state.applyDocumentUpdate(meta, updated))
+      .catch((error) => state.setError(String(error)));
+  };
+
+  // Glide otherwise delivers a multi-cell delete as individual edits. Validate the
+  // whole range together and refresh only after the backend accepts it.
+  const onCellsEdited: DataEditorProps["onCellsEdited"] = (items) => {
+    if (items.length < 2) return false;
+    const state = useStore.getState();
+    if (readOnly || state.activeId !== docId) return true;
+    const changes: [number, number, string][] = [];
+    for (const {
+      location: [col, row],
+      value,
+    } of items) {
+      const physical = projection.physical[col];
+      if (physical == null || value.kind !== GridCellKind.Text) {
+        state.setError("The selected range cannot be edited.");
+        return true;
+      }
+      changes.push([row, physical, value.data]);
+    }
+    void state
+      .trackEdit(docId, api.setCells(docId, changes, meta.revision))
+      .then((updated) => state.applyDocumentUpdate(meta, updated))
+      .catch((error) => state.setError(String(error)));
+    return true;
+  };
 
   const onPaste = useCallback(
     (target: Item, values: readonly (readonly string[])[]) => {
-      if (readOnly) return false;
+      if (readOnly || useStore.getState().activeId !== docId) return false;
       const [col, row] = target;
-      const phys = projectionRef.current.physical[col] ?? col;
       const block = values.map((line) => Array.from(line));
-      void useStore.getState().pasteBlock(row, phys, block);
+      const state = useStore.getState();
+      void state.pasteBlock(row, col, block).catch((e) => state.setError(String(e)));
       return false; // applied via the backend, which triggers a reload
     },
-    [readOnly],
+    [readOnly, docId],
   );
 
   const onColumnResize = useCallback(
@@ -673,23 +836,40 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
   const onGridSelectionChange = useCallback((next: GridSelection) => {
     setSelectionState(next);
     const range = next.current?.range;
+    const { physical, identity } = projectionRef.current;
+    const state = useStore.getState();
 
-    // Selected rows/columns combine marker selections and the active range.
-    const rowsSel = new Set<number>(next.rows.toArray());
-    const colsSel = new Set<number>(next.columns.toArray());
-    if (range) {
-      for (let r = range.y; r < range.y + range.height; r++) rowsSel.add(r);
-      for (let c = range.x; c < range.x + range.width; c++) colsSel.add(c);
+    // Glide can report the same cell repeatedly. Keep its full local selection
+    // (including modifier ranges), but avoid restarting store subscribers.
+    if (range?.width === 1 && range.height === 1 && !next.rows.length && !next.columns.length) {
+      const col = physical[range.x] ?? range.x;
+      const prev = state.selectionRect;
+      if (
+        prev?.width === 1 &&
+        prev.height === 1 &&
+        prev.x === range.x &&
+        prev.y === range.y &&
+        state.selectedRows.length === 1 &&
+        state.selectedRows[0] === range.y &&
+        state.selectedCols.length === 1 &&
+        state.selectedCols[0] === col
+      )
+        return;
+      state.setSelection(rectOf(range), [range.y], [col]);
+      return;
     }
-    const physical = projectionRef.current.physical;
-    const rows = [...rowsSel].sort((a, b) => a - b);
+
+    const rows = selectedIndices(next.rows, range?.y, range?.height);
+    const cols = selectedIndices(next.columns, range?.x, range?.width);
     // The store (and every consumer: transforms, exports, Copy As) sees
     // PHYSICAL columns; the rect stays display-space for grid restore and is
     // translated per consumer.
-    const cols = [...colsSel].map((c) => physical[c] ?? c).sort((a, b) => a - b);
+    if (!identity) {
+      for (let i = 0; i < cols.length; i++) cols[i] = physical[cols[i]] ?? cols[i];
+      if (cols.length > 1) cols.sort((a, b) => a - b);
+    }
 
-    // Stats are computed in Rust over the full range (see the store).
-    useStore.getState().setSelection(range ? rectOf(range) : null, rows, cols);
+    state.setSelection(range ? rectOf(range) : null, rows, cols);
   }, []);
 
   // ----- header menu (column operations) ---------------------------------
@@ -706,7 +886,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
       if (row < 0 || col < 0) return;
       event.preventDefault();
       const phys = projectionRef.current.physical[col] ?? col;
-      const record = recordCache.current.get(row) ?? null;
+      const record = recordForRow(row);
       setCellMenu({
         row,
         col: phys,
@@ -718,22 +898,42 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
         entry: record == null ? undefined : recordIndex.get(record),
       });
     },
-    [recordIndex, meta.columnIds, meta.headers],
+    [recordForRow, recordIndex, meta.columnIds, meta.headers],
   );
 
   // ----- scroll to the active find match ---------------------------------
 
+  // Keep the scope selected while showing exactly which cell Replace targets.
+  const findHighlight = useMemo<DataEditorProps["highlightRegions"]>(() => {
+    const hit = findMatches && matchAt(findMatches, findIndex);
+    if (!hit) return;
+    const x = physicalToDisplay(projection, hit.col);
+    if (x === null) return;
+    return [
+      {
+        range: { x, y: hit.row, width: 1, height: 1 },
+        color: dark ? "rgba(251, 191, 36, 0.32)" : "rgba(245, 158, 11, 0.24)",
+        style: "solid",
+      },
+    ];
+  }, [findMatches, findIndex, projection, dark]);
+
   useEffect(() => {
-    if (findMatches.length === 0) return;
-    const match = findMatches[findIndex];
+    const match = findTarget;
     if (!match) return;
     // Matches carry PHYSICAL columns; scroll in display space. A match in a
     // hidden column still scrolls its row into view (column 0).
-    const display = physicalToDisplay(projectionRef.current, match.col) ?? 0;
-    gridRef.current?.scrollTo(display, match.row, "both", 0, 0, {
+    const display = physicalToDisplay(projectionRef.current, match.col);
+    gridRef.current?.scrollTo(display ?? 0, match.row, "both", 0, 0, {
       vAlign: "center",
       hAlign: "center",
     });
+    if (useStore.getState().find.inSelection) return;
+    if (display === null) {
+      setSelectionState({ columns: CompactSelection.empty(), rows: CompactSelection.empty() });
+      useStore.getState().setSelection(null, [], []);
+      return;
+    }
     setSelectionState({
       columns: CompactSelection.empty(),
       rows: CompactSelection.empty(),
@@ -745,8 +945,8 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
     });
     // Mirror into the store so selection-driven commands (F13 cell editor)
     // target the cell that is actually highlighted.
-    useStore.getState().setSelection({ x: match.col, y: match.row, width: 1, height: 1 }, [], []);
-  }, [findMatches, findIndex]);
+    useStore.getState().setSelection({ x: display, y: match.row, width: 1, height: 1 }, [], []);
+  }, [findTarget]);
 
   // ----- jump requests (e.g. a diagnostics sample) ------------------------
 
@@ -847,10 +1047,11 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
   // they never tint a row or draw a glyph.
   const entryForDisplayRow = useCallback(
     (row: number): RowAnnotationView | undefined => {
-      const record = recordCache.current.get(row);
+      if (!recordIndex.size) return undefined;
+      const record = recordForRow(row);
       return record == null ? undefined : recordIndex.get(record);
     },
-    [recordIndex],
+    [recordForRow, recordIndex],
   );
 
   // Subtly tint annotated rows so they read at a glance even off-glyph. Star
@@ -882,7 +1083,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
       const { ctx, rect, col, row } = args;
       const entry = entryForDisplayRow(row);
       if (!entry) return;
-      const record = recordCache.current.get(row);
+      const record = entry.record;
       const phys = projectionRef.current.physical[col] ?? col;
       const colId = meta.columnIds[phys];
       if (record != null && colId && cellNoteIndex.get(record)?.has(colId)) {
@@ -893,18 +1094,96 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
     [entryForDisplayRow, cellNoteIndex, meta.columnIds],
   );
 
-  // Effective leading freeze: pinned view columns when any, else the manual
-  // "freeze up to here" count (both clamped below the display width).
-  const displayCount = projection.physical.length;
-  const effectiveFreeze = Math.min(
-    projection.frozen > 0 ? projection.frozen : frozenCols,
-    Math.max(0, displayCount - 1),
-  );
+  // WebKitGTK does not reliably expose navigator.clipboard for asynchronous
+  // grid operations. Use Tauri for focused grid shortcuts on Linux. Keep
+  // browser clipboard handling for inline editors and other platforms.
+  const nativeClipboard = /linux/i.test(navigator.userAgent);
+  const clipboard = async (key: string) => {
+    const state = useStore.getState();
+    const { selectionRect: rect, selectedRows, selectedCols } = state;
+    const visible = projection.physical;
+    const current = () => {
+      const next = useStore.getState();
+      return (
+        next.activeId === docId &&
+        next.selectionRect === rect &&
+        (rect !== null ||
+          (next.selectedRows === selectedRows && next.selectedCols === selectedCols)) &&
+        next.columnLayout === state.columnLayout &&
+        next.tabs.find((t) => t.id === docId)?.revision === meta.revision
+      );
+    };
+    if (key === "v") {
+      if (readOnly) return;
+      const col = rect?.x ?? (selectedCols.length === 1 ? visible.indexOf(selectedCols[0]) : 0);
+      const row = rect?.y ?? (selectedRows.length === 1 ? selectedRows[0] : 0);
+      if (col < 0 || (!rect && selectedRows.length !== 1 && selectedCols.length !== 1)) return;
+      const text = await readText();
+      if (current()) await state.pasteBlock(row, col, text);
+      return;
+    }
+    const target = resolveCopyTarget(
+      "selection",
+      rect && { y: rect.y, height: rect.height, cols: visible.slice(rect.x, rect.x + rect.width) },
+      selectedRows,
+      selectedCols,
+      visible,
+    );
+    if (!target) return;
+    const text = await api.copyAs(docId, target.rows, target.cols, false, { type: "tsv" });
+    if (!current()) return;
+    // The serializer terminates its final record. A clipboard block doesn't.
+    await writeText(text.endsWith("\n") ? text.slice(0, -1) : text);
+    if (key === "x" && rect && !readOnly && current()) {
+      // Expand a single quoted empty field on the backend. This uses the
+      // same allocation limit, column mapping and validation as a paste.
+      if (target.cols.length !== rect.width || rect.width < 1 || rect.height < 1) return;
+      const updated = await api.applyPasteSpecial(
+        docId,
+        '""',
+        { mode: "overwrite", repeatToFill: true, columns: visible },
+        rect.y,
+        rect.x,
+        rect.height,
+        rect.width,
+        meta.revision,
+      );
+      state.applyDocumentUpdate(meta, updated);
+    }
+  };
 
   return (
-    <div className="gdg-wrapper">
+    <div
+      className="gdg-wrapper"
+      onKeyDownCapture={(e) => {
+        if (
+          !nativeClipboard ||
+          !e.ctrlKey ||
+          e.altKey ||
+          e.metaKey ||
+          e.shiftKey ||
+          e.nativeEvent.isComposing ||
+          document.querySelector('[aria-modal="true"]') ||
+          (e.target as HTMLElement).closest("input,textarea,button,select,[contenteditable=true]")
+        )
+          return;
+        const key = e.key.toLowerCase();
+        if (key !== "c" && key !== "v" && key !== "x") return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        const state = useStore.getState();
+        const operation = clipboard(key);
+        // A paste/cut may still be reading the native clipboard when the
+        // next keystroke requests a save. Include that time in the wait.
+        if (key !== "c") state.trackEdit(docId, operation);
+        void operation.catch((err) => state.setError(String(err)));
+      }}
+    >
       <DataEditor
+        key={docId}
         ref={gridRef}
+        provideEditor={provideEditor}
         theme={dark ? darkGridTheme : lightGridTheme}
         columns={columns}
         headerIcons={HEADER_ICONS}
@@ -913,6 +1192,8 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
         freezeColumns={effectiveFreeze}
         getCellContent={getCellContent}
         onCellEdited={onCellEdited}
+        onCellsEdited={onCellsEdited}
+        onFillPattern={onFillPattern}
         onPaste={onPaste}
         onColumnResize={onColumnResize}
         onColumnMoved={onColumnMoved}
@@ -922,6 +1203,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
         onCellContextMenu={onCellContextMenu}
         getRowThemeOverride={getRowThemeOverride}
         drawCell={drawCell}
+        highlightRegions={findHighlight}
         gridSelection={selection}
         onGridSelectionChange={onGridSelectionChange}
         getCellsForSelection={getCellsForSelection}
@@ -951,7 +1233,7 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
           state={cellMenu}
           docId={meta.id}
           readOnly={readOnly}
-          hasHighlights={highlightRuleCount > 0}
+          hasHighlights={highlightRules.length > 0}
           onExplain={() => {
             setExplainCell({ ...cellMenu });
             setCellMenu(null);
@@ -973,6 +1255,21 @@ export function Grid({ meta, dataVersion, dark }: GridProps) {
 
 function rectOf(range: Rectangle) {
   return { x: range.x, y: range.y, width: range.width, height: range.height };
+}
+
+// Merge marker intervals before expanding them. A contiguous selection only
+// needs the final store array, even when it spans millions of rows.
+function selectedIndices(markers: CompactSelection, start = 0, count = 0): number[] {
+  if (markers.length) {
+    const merged = count > 0 ? markers.add([start, start + count]) : markers;
+    start = merged.first()!;
+    count = merged.length;
+    if (merged.last() !== start + count - 1) return merged.toArray();
+  }
+  if (count === 1) return [start];
+  const indices = new Array<number>(count);
+  for (let i = 0; i < count; i++) indices[i] = start + i;
+  return indices;
 }
 
 // ----- F40 annotation drawing -------------------------------------------------
@@ -1205,9 +1502,9 @@ function CellContextMenu({
   const copyFull = async () => {
     try {
       const value = await api.getCell(docId, state.row, state.col);
-      await navigator.clipboard.writeText(value);
-    } catch {
-      // Clipboard/read failures surface elsewhere; the menu just closes.
+      await writeText(value);
+    } catch (err) {
+      useStore.getState().setError(String(err));
     }
     onClose();
   };

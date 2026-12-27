@@ -117,16 +117,22 @@ export function bindingLabel(binding: string): string {
 export function effectiveBindings(
   defaults: ReadonlyMap<string, string>,
   overrides: Record<string, string | null> | undefined,
+  known?: ReadonlyMap<string, unknown>,
 ): Map<string, string> {
   const out = new Map<string, string>();
-  for (const [id, binding] of defaults) out.set(id, binding);
+  const taken = new Set<string>();
+  // Settings can predate new commands. Never give a new default priority
+  // over a binding the user explicitly chose for an existing command.
   for (const [id, binding] of Object.entries(overrides ?? {})) {
-    if (binding === null) {
-      out.delete(id);
-    } else {
-      const normalized = normalizeBinding(binding);
-      if (normalized) out.set(id, normalized);
+    if (typeof binding !== "string" || (known && !known.has(id))) continue;
+    const key = normalizeBinding(binding);
+    if (key && !taken.has(key)) {
+      out.set(id, key);
+      taken.add(key);
     }
+  }
+  for (const [id, key] of defaults) {
+    if (overrides?.[id] !== null && !out.has(id) && !taken.has(key)) out.set(id, key);
   }
   return out;
 }

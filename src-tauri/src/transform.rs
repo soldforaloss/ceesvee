@@ -138,9 +138,8 @@ enum Compiled {
     Lower,
     Title,
     ReplaceText {
-        find: String,
+        regex: regex::Regex,
         replace: String,
-        case_sensitive: bool,
     },
     ReplaceRegex {
         regex: regex::Regex,
@@ -181,9 +180,11 @@ fn compile(spec: &TransformSpec) -> AppResult<Compiled> {
                 return Err(AppError::invalid("the text to find cannot be empty"));
             }
             Compiled::ReplaceText {
-                find: find.clone(),
+                regex: regex::RegexBuilder::new(&regex::escape(find))
+                    .case_insensitive(!case_sensitive)
+                    .build()
+                    .map_err(|e| AppError::invalid(format!("invalid search text: {e}")))?,
                 replace: replace.clone(),
-                case_sensitive: *case_sensitive,
             }
         }
         TransformSpec::ReplaceRegex { pattern, replace } => Compiled::ReplaceRegex {
@@ -202,13 +203,12 @@ fn compile(spec: &TransformSpec) -> AppResult<Compiled> {
             false_value: false_value.clone(),
         },
         TransformSpec::NormalizeDates { format } => {
-            // Reject invalid strftime specs up front (chrono would otherwise
-            // surface them as a formatting error mid-write).
-            let items: Vec<_> = chrono::format::StrftimeItems::new(format).collect();
-            if items
-                .iter()
-                .any(|i| matches!(i, chrono::format::Item::Error))
-            {
+            // Valid timezone directives still cannot format a NaiveDateTime.
+            // Probe via the fallible formatter before using to_string on cells.
+            use std::fmt::Write;
+            let date = chrono::NaiveDateTime::default();
+            let probe = date.format(format);
+            if write!(String::new(), "{probe}").is_err() {
                 return Err(AppError::invalid("invalid date format string"));
             }
             Compiled::Dates {
@@ -241,18 +241,11 @@ fn apply_cell(op: &Compiled, value: &str) -> Result<Option<String>, ()> {
         Compiled::Upper => Ok(changed(value.to_uppercase())),
         Compiled::Lower => Ok(changed(value.to_lowercase())),
         Compiled::Title => Ok(changed(title_case(value))),
-        Compiled::ReplaceText {
-            find,
-            replace,
-            case_sensitive,
-        } => {
-            let new = if *case_sensitive {
-                value.replace(find.as_str(), replace)
-            } else {
-                replace_case_insensitive(value, find, replace)
-            };
-            Ok(changed(new))
-        }
+        Compiled::ReplaceText { regex, replace } => Ok(changed(
+            regex
+                .replace_all(value, regex::NoExpand(replace))
+                .into_owned(),
+        )),
         Compiled::ReplaceRegex { regex, replace } => Ok(changed(
             regex.replace_all(value, replace.as_str()).into_owned(),
         )),
@@ -336,30 +329,6 @@ fn title_case(value: &str) -> String {
             at_word_start = true;
         }
     }
-    out
-}
-
-fn replace_case_insensitive(value: &str, find: &str, replace: &str) -> String {
-    let lower_value = value.to_lowercase();
-    let lower_find = find.to_lowercase();
-    if lower_find.is_empty() {
-        return value.to_string();
-    }
-    let mut out = String::with_capacity(value.len());
-    let mut cursor = 0;
-    while let Some(pos) = lower_value[cursor..].find(&lower_find) {
-        let start = cursor + pos;
-        // The lowercase haystack keeps char boundaries aligned closely enough
-        // for find(), but slice the ORIGINAL string by byte offsets computed
-        // on the lowercase one only when they are valid boundaries.
-        if !value.is_char_boundary(start) || !value.is_char_boundary(start + find.len()) {
-            break;
-        }
-        out.push_str(&value[cursor..start]);
-        out.push_str(replace);
-        cursor = start + find.len();
-    }
-    out.push_str(&value[cursor..]);
     out
 }
 
@@ -520,6 +489,17 @@ fn compute_split(
         ctx.flush_progress();
     }
 
+    // One unusually wide cell fans out into a rectangular grid across every
+    // row, including those outside the selection. Check before allocating.
+    if max_parts
+        .saturating_mul(rows.len())
+        .saturating_mul(size_of::<String>()) as u64
+        > crate::index::MEMORY_DECISION_THRESHOLD
+    {
+        return Err(AppError::invalid(
+            "the split would use over 1 GiB for cells alone — choose a narrower split",
+        ));
+    }
     let base = doc.headers()[column].clone();
     let base = if base.trim().is_empty() {
         format!("Column {}", column + 1)
@@ -665,6 +645,37 @@ mod tests {
 
     fn run(doc: &Document, spec: TransformSpec, scope: ExportScope) -> Computed {
         compute(doc, &spec, &scope, None).unwrap()
+    }
+
+    #[test]
+    fn literal_replacements_follow_original_unicode_boundaries() {
+        let d = doc_from("v\nK\nkab\nİk\n");
+        let computed = run(
+            &d,
+            TransformSpec::ReplaceText {
+                find: "K".into(),
+                replace: "$1".into(),
+                case_sensitive: false,
+            },
+            ExportScope::All,
+        );
+        let after: Vec<_> = computed
+            .preview
+            .examples
+            .iter()
+            .map(|e| e.after.as_str())
+            .collect();
+        assert_eq!(after, ["$1", "$1ab", "İ$1"]);
+    }
+
+    #[test]
+    fn dates_without_a_timezone_reject_timezone_formats_before_scanning() {
+        for format in ["%Z", "%Y-%m-%d %z", "%+"] {
+            assert!(compile(&TransformSpec::NormalizeDates {
+                format: format.into()
+            })
+            .is_err());
+        }
     }
 
     #[test]
@@ -823,6 +834,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("date format"));
+    }
+
+    #[test]
+    fn split_rejects_rectangular_expansion_before_allocating() {
+        let d = doc_from(&format!(
+            "v\n{}\n{}",
+            "-".repeat(10_000),
+            "x\n".repeat(10_000)
+        ));
+        let result = compute(
+            &d,
+            &TransformSpec::SplitByDelimiter {
+                column: 0,
+                delimiter: "-".into(),
+            },
+            &ExportScope::All,
+            None,
+        );
+        assert!(result.unwrap_err().to_string().contains("1 GiB"));
     }
 
     #[test]

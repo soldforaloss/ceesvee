@@ -125,6 +125,11 @@ pub enum ContentFingerprint {
 /// A readable table: logical schema, row-count hint, bounded window reads,
 /// cooperative cancellation and a content fingerprint.
 pub trait TabularSource {
+    /// A backing path that generated export names must never overwrite.
+    fn source_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// The logical columns, in read order.
     fn columns(&self) -> Vec<TabularColumn>;
 
@@ -229,6 +234,10 @@ impl<'a> DocumentSource<'a> {
 }
 
 impl TabularSource for DocumentSource<'_> {
+    fn source_path(&self) -> Option<&std::path::Path> {
+        self.doc.path.as_deref()
+    }
+
     fn columns(&self) -> Vec<TabularColumn> {
         let ids = self.doc.column_ids();
         self.doc
@@ -389,7 +398,7 @@ impl CsvSink {
     /// Open the staging file next to `dest`. Nothing is visible at `dest`
     /// until [`TabularSink::finish`].
     pub fn create(dest: &std::path::Path, options: &ExportOptions) -> AppResult<CsvSink> {
-        let delimiter = util::delimiter_to_byte(&options.delimiter);
+        let delimiter = util::checked_delimiter(&options.delimiter)?;
         let quote_style = export::quote_style_of(options);
         let terminator = export::terminator_of(options);
         let out = save::AtomicWriter::create(dest, options.backup)?;
@@ -445,6 +454,20 @@ impl CsvSink {
         self.writer = Self::make_writer(self.delimiter, self.quote_style, self.terminator, buf);
         self.estimated = 0;
         Ok(())
+    }
+
+    /// Complete the CSV without publishing it. A multi-file export can hash
+    /// the staged bytes and wait for every partition before committing.
+    pub(crate) fn stage(&mut self) -> AppResult<save::AtomicWriter> {
+        if self.n_cols.is_none() {
+            return Err(AppError::invalid(
+                "declare the sink schema (begin) before finishing",
+            ));
+        }
+        self.drain(None)?;
+        self.out
+            .take()
+            .ok_or_else(|| AppError::invalid("the sink is already finished"))
     }
 }
 
@@ -512,17 +535,7 @@ impl TabularSink for CsvSink {
     }
 
     fn finish(&mut self) -> AppResult<u64> {
-        if self.n_cols.is_none() {
-            return Err(AppError::invalid(
-                "declare the sink schema (begin) before finishing",
-            ));
-        }
-        self.drain(None)?;
-        let out = self
-            .out
-            .take()
-            .ok_or_else(|| AppError::invalid("the sink is already finished"))?;
-        out.commit()?;
+        self.stage()?.commit()?;
         Ok(self.bytes)
     }
 }

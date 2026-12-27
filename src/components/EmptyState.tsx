@@ -59,7 +59,7 @@ export function EmptyState() {
       )}
 
       <p className="text-xs text-zinc-400 dark:text-zinc-600">
-        Tip: drag a file onto the window to open it, or use the buttons above.
+        Drag files here or choose several at once with Open file.
       </p>
     </div>
   );

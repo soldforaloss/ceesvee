@@ -521,11 +521,55 @@ pub fn canonical_text(schema: &ColumnSchema, raw: &str) -> Option<String> {
             TypedValue::Float(f) => f.to_string(),
             TypedValue::Boolean(b) => b.to_string(),
             TypedValue::Date(d) => d.format("%Y-%m-%d").to_string(),
-            TypedValue::DateTime(dt) => dt.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            TypedValue::DateTime(dt) => {
+                // Parsed values with a configured zone are already UTC. Mark
+                // them so a second conversion doesn't shift them again.
+                if schema.time_zone.is_some() {
+                    dt.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string()
+                } else {
+                    dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+                }
+            }
             TypedValue::Uuid(u) => u,
-            TypedValue::Json(j) => serde_json::to_string(&j).unwrap_or_else(|_| raw.to_string()),
+            TypedValue::Json(_) => compact_json(raw),
         }),
         _ => None,
+    }
+}
+
+/// The caller has validated the JSON. Remove only insignificant whitespace.
+/// Re-serializing a Value would round numbers and erase duplicate object keys.
+fn compact_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in raw.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if !quoted && c.is_ascii_whitespace() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Converting a column keeps its declared locale. A canonical decimal point
+/// could otherwise be interpreted as a grouping mark on the next read.
+pub(crate) fn canonical_for_storage(schema: &ColumnSchema, raw: &str) -> Option<String> {
+    let text = canonical_text(schema, raw)?;
+    if matches!(
+        schema.logical_type,
+        LogicalType::Decimal | LogicalType::Float
+    ) && separators(schema.locale.as_deref()).decimal == ','
+    {
+        Some(text.replace('.', ","))
+    } else {
+        Some(text)
     }
 }
 
@@ -1022,15 +1066,15 @@ impl DecimalValue {
         if sa == 0 {
             return Ordering::Equal;
         }
-        // Rescaling UP is exact (zero padding only), so compare at the wider
-        // scale. Digits carry no leading zeros: longer means larger.
-        let scale = self.scale.max(other.scale);
-        let (a, b) = (self.rescaled(scale), other.rescaled(scale));
-        let magnitude = a
-            .digits
-            .len()
-            .cmp(&b.digits.len())
-            .then_with(|| a.digits.cmp(&b.digits));
+        // Align the decimal points without allocating padded strings. With
+        // no leading zeros the larger position wins, even for 0.001 vs 0.01.
+        // At equal positions, trailing zeros cannot affect the comparison.
+        let position = |d: &Self| d.digits.len() as i128 - i128::from(d.scale);
+        let magnitude = position(self).cmp(&position(other)).then_with(|| {
+            self.digits
+                .trim_end_matches('0')
+                .cmp(other.digits.trim_end_matches('0'))
+        });
         if sa < 0 {
             magnitude.reverse()
         } else {
@@ -1079,13 +1123,22 @@ fn state_rank(state: &CellState) -> u8 {
 /// the null-ish and invalid bands.
 pub fn compare_cells(schema: &ColumnSchema, a: &str, b: &str) -> Ordering {
     let (ca, cb) = (classify(Some(a), schema), classify(Some(b), schema));
-    let rank = state_rank(&ca).cmp(&state_rank(&cb));
+    compare_classified((&ca, a), (&cb, b))
+}
+
+/// The sort may already have classified each cell once. Keep its typed
+/// ordering and raw text tie-breaks identical to the uncached comparator.
+pub(crate) fn compare_classified(
+    (ca, a): (&CellState, &str),
+    (cb, b): (&CellState, &str),
+) -> Ordering {
+    let rank = state_rank(ca).cmp(&state_rank(cb));
     if rank != Ordering::Equal {
         return rank;
     }
     match (ca, cb) {
         (CellState::Valid(va), CellState::Valid(vb)) => {
-            compare_typed(&va, &vb).then_with(|| a.cmp(b))
+            compare_typed(va, vb).then_with(|| a.cmp(b))
         }
         _ => a.cmp(b),
     }
@@ -1110,6 +1163,8 @@ pub fn numeric_cell(schema: &ColumnSchema, cell: &str) -> NumericCell {
         CellState::Valid(TypedValue::Decimal(d)) => d
             .to_plain_string()
             .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
             .map(NumericCell::Value)
             .unwrap_or(NumericCell::Invalid),
         CellState::Valid(TypedValue::Float(f)) => NumericCell::Value(f),
@@ -1804,6 +1859,42 @@ mod tests {
     // ----- canonical conversion text --------------------------------------
 
     #[test]
+    fn canonical_json_keeps_numbers_duplicate_keys_and_escaped_strings() {
+        let schema = probe(LogicalType::Json);
+        let raw = r#" { "id": 123456789012345678901, "id": 1.123456789012345678901, "s": " a \" b \\ " } "#;
+        let expected =
+            r#"{"id":123456789012345678901,"id":1.123456789012345678901,"s":" a \" b \\ "}"#;
+        assert_eq!(canonical_text(&schema, raw).as_deref(), Some(expected));
+        assert_eq!(canonical_text(&schema, expected).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn canonical_datetime_preserves_fractional_seconds() {
+        let schema = probe(LogicalType::Datetime);
+        for (raw, expected) in [
+            ("2024-01-31 10:00:00.123", "2024-01-31T10:00:00.123"),
+            (
+                "2024-01-31T10:00:00.123456789+02:00",
+                "2024-01-31T08:00:00.123456789",
+            ),
+        ] {
+            assert_eq!(canonical_text(&schema, raw).as_deref(), Some(expected));
+            assert_eq!(valid(&schema, expected), valid(&schema, raw));
+        }
+    }
+
+    #[test]
+    fn canonical_datetime_does_not_apply_the_schema_zone_twice() {
+        let mut schema = probe(LogicalType::Datetime);
+        schema.time_zone = Some("Europe/Berlin".to_string());
+        let raw = "2024-06-01 12:00:00";
+        let canonical = canonical_text(&schema, raw).unwrap();
+        assert_eq!(canonical, "2024-06-01T10:00:00Z");
+        assert_eq!(valid(&schema, &canonical), valid(&schema, raw));
+        assert_eq!(canonical_text(&schema, &canonical), Some(canonical));
+    }
+
+    #[test]
     fn canonical_text_forms() {
         assert_eq!(
             canonical_text(&probe(LogicalType::Integer), "007"),
@@ -2104,6 +2195,67 @@ mod tests {
     }
 
     #[test]
+    fn decimal_comparison_matches_rescaling_across_signs_and_precisions() {
+        let values = [
+            "-10",
+            "-1.001",
+            "-.01",
+            "-0.00",
+            "0",
+            "0.000000101",
+            "0.00001",
+            ".0000100",
+            "+0001.5",
+            "1.50",
+            "1.501",
+            "1.5000000000000000001",
+            "1.5000000000000000000",
+            "10.0",
+            "100",
+            "9007199254740993.99",
+        ]
+        .map(|s| decimal_from_normalized(s).unwrap());
+        for a in &values {
+            for b in &values {
+                let scale = a.scale.max(b.scale);
+                let x = a.rescaled(scale);
+                let y = b.rescaled(scale);
+                let expected = x.signum().cmp(&y.signum()).then_with(|| {
+                    let ord = x
+                        .digits
+                        .len()
+                        .cmp(&y.digits.len())
+                        .then_with(|| x.digits.cmp(&y.digits));
+                    if x.negative {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+                assert_eq!(a.cmp_value(b), expected, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_comparison_does_not_allocate_the_scale_difference() {
+        let tiny = DecimalValue {
+            negative: false,
+            digits: "10".into(),
+            scale: u32::MAX,
+        };
+        let same = DecimalValue {
+            negative: false,
+            digits: "1".into(),
+            scale: u32::MAX - 1,
+        };
+        assert_eq!(tiny.cmp_value(&same), Ordering::Equal);
+        assert!(tiny
+            .cmp_value(&decimal_from_normalized("1").unwrap())
+            .is_lt());
+    }
+
+    #[test]
     fn compare_cells_ranks_nullish_valid_invalid() {
         let mut schema = probe(LogicalType::Integer);
         schema.null_tokens = vec!["NULL".to_string()];
@@ -2118,6 +2270,20 @@ mod tests {
         assert_eq!(compare_cells(&schema, "abc", "abd"), Less);
         // Equal typed values with different text still order deterministically.
         assert_eq!(compare_cells(&schema, "007", "7"), Less);
+    }
+
+    #[test]
+    fn exact_decimal_beyond_f64_range_is_not_an_infinite_aggregate() {
+        let schema = probe(LogicalType::Decimal);
+        let large = "9".repeat(400);
+        assert_eq!(
+            canonical_text(&schema, &large).as_deref(),
+            Some(large.as_str())
+        );
+        assert!(matches!(
+            numeric_cell(&schema, &large),
+            NumericCell::Invalid
+        ));
     }
 
     #[test]

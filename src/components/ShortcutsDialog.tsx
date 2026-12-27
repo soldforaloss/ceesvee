@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 
 import { registry, type AppCommand, type CommandCategory } from "../lib/commands";
-import { bindingFromEvent, bindingLabel, effectiveBindings, findConflict } from "../lib/shortcuts";
+import { bindingFromEvent, bindingLabel, findConflict } from "../lib/shortcuts";
 import { useStore } from "../store/useStore";
 import { Modal } from "./Modal";
 
@@ -35,7 +35,7 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
 
   const commands = useMemo(() => registry.staticCommands(), []);
   const defaults = useMemo(() => registry.defaultBindings(), []);
-  const bindings = useMemo(() => effectiveBindings(defaults, overrides), [defaults, overrides]);
+  const bindings = registry.bindings(overrides).byId;
 
   const grouped = useMemo(() => {
     const byCategory = new Map<CommandCategory, AppCommand[]>();

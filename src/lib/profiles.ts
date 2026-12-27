@@ -1,8 +1,9 @@
 // Pure helpers for file profiles (F08): path matching and profile assembly.
 
 import type { DocumentMeta, FileProfile, ProfileMatch } from "../types";
+import { pathKey } from "./project";
 
-/** Normalize a path for comparison: forward slashes, lower-case (Windows). */
+/** Extension and glob patterns match without regard to case. */
 function normalize(path: string): string {
   return path.replace(/\\/g, "/").toLowerCase();
 }
@@ -39,17 +40,16 @@ export function globToRegExp(pattern: string): RegExp {
 
 /** Whether one profile applies to a file path. */
 export function profileMatches(matcher: ProfileMatch, path: string): boolean {
-  const p = normalize(path);
   switch (matcher.type) {
     case "exactPath":
-      return p === normalize(matcher.path);
+      return pathKey(path) === pathKey(matcher.path);
     case "directory": {
-      const dir = normalize(matcher.directory).replace(/\/+$/, "");
-      return p.startsWith(dir + "/");
+      return matcher.directory !== "" && pathKey(path).startsWith(pathKey(matcher.directory) + "/");
     }
     case "extension":
       return extensionOf(path) === matcher.extension.replace(/^\./, "").toLowerCase();
     case "glob": {
+      const p = normalize(path);
       const re = safeGlob(matcher.pattern);
       if (!re) return false;
       // Patterns without a slash match the file name; with one, the full path.

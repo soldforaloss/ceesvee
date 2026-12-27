@@ -254,13 +254,13 @@ pub fn profile_column(
         bool: 0,
         text: 0,
     };
-    let mut top = TopK::new(TOP_K_CAPACITY.max(options.top_k));
+    let mut top = TopK::new(TOP_K_CAPACITY);
     let mut exact_distinct: Option<std::collections::HashSet<u64>> =
         Some(std::collections::HashSet::new());
     let mut hll = HyperLogLog::new();
 
     let mut numbers: Vec<f64> = Vec::new();
-    let mut sum = 0.0f64;
+    let mut mean = 0.0f64;
     let mut earliest: Option<(chrono::NaiveDateTime, String)> = None;
     let mut latest: Option<(chrono::NaiveDateTime, String)> = None;
     let mut len_min = usize::MAX;
@@ -282,7 +282,7 @@ pub fn profile_column(
             let cell = row.get(column).map(String::as_str).unwrap_or("");
             let trimmed = cell.trim();
             let class = match &schema {
-                Some(s) => match schema_class(s, cell, &mut numbers, &mut sum) {
+                Some(s) => match schema_class(s, cell, &mut numbers, &mut mean) {
                     Some(class) => class,
                     None => {
                         // Empty, a configured null token, or missing: all
@@ -303,7 +303,7 @@ pub fn profile_column(
                     if schema.is_none() {
                         if let Some(n) = analyze::as_number(trimmed) {
                             numbers.push(n);
-                            sum += n;
+                            mean = analyze::update_mean(mean, n, numbers.len());
                         }
                     }
                 }
@@ -362,7 +362,7 @@ pub fn profile_column(
         Some(NumericProfile {
             min: numbers[0],
             max: numbers[numbers.len() - 1],
-            mean: sum / numbers.len() as f64,
+            mean,
             median: quantile(&numbers, 0.5),
             q1: quantile(&numbers, 0.25),
             q3: quantile(&numbers, 0.75),
@@ -402,14 +402,14 @@ pub fn profile_column(
 
 /// Classify one cell under a DECLARED schema for the profile buckets:
 /// `None` = blank-ish (empty or a configured null token). Valid numeric
-/// values also land in the numeric stats (`numbers`/`sum`) here, since the
+/// values also land in the numeric stats (`numbers`/`mean`) here, since the
 /// typed reading — not the f64 heuristic — is the source of truth. Invalid
 /// cells count as text.
 fn schema_class(
     schema: &crate::schema::ColumnSchema,
     cell: &str,
     numbers: &mut Vec<f64>,
-    sum: &mut f64,
+    mean: &mut f64,
 ) -> Option<CellClass> {
     use crate::schema::{classify, CellState, TypedValue};
     match classify(Some(cell), schema) {
@@ -420,9 +420,11 @@ fn schema_class(
                     crate::schema::numeric_cell(schema, cell)
                 {
                     numbers.push(n);
-                    *sum += n;
+                    *mean = analyze::update_mean(*mean, n, numbers.len());
+                    CellClass::Number
+                } else {
+                    CellClass::Text
                 }
-                CellClass::Number
             }
             TypedValue::Boolean(_) => CellClass::Bool,
             TypedValue::Date(_) | TypedValue::DateTime(_) => CellClass::Date,
@@ -459,7 +461,7 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
     if lo == hi {
         sorted[lo]
     } else {
-        sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
+        analyze::interpolate(sorted[lo], sorted[hi], pos - lo as f64)
     }
 }
 
@@ -605,6 +607,37 @@ mod tests {
         assert_eq!(p.latest_date.as_deref(), Some("2024-03-01"));
         assert_eq!(p.inferred_kind, ColumnKind::Date);
         assert_eq!(p.type_counts.date, 3);
+    }
+
+    #[test]
+    fn profile_never_allocates_more_than_the_top_k_capacity() {
+        let d = doc_from("v\n1\n1\n2\n");
+        let (_r, ctx) = ctx();
+        let options = ProfileOptions { top_k: usize::MAX };
+        let p = profile_column(&d, 0, ProfileScope::All, &options, &ctx).unwrap();
+        assert_eq!(p.top_values.len(), 2);
+    }
+
+    #[test]
+    fn finite_profile_inputs_do_not_turn_into_null_statistics() {
+        let (_r, ctx) = ctx();
+        let stats = |csv: &str| {
+            profile_column(
+                &doc_from(csv),
+                0,
+                ProfileScope::All,
+                &ProfileOptions::default(),
+                &ctx,
+            )
+            .unwrap()
+            .numeric
+            .unwrap()
+        };
+        assert_eq!(stats("v\n1e308\n1e308\n").mean, 1e308);
+        let opposite = stats("v\n-1e308\n1e308\n");
+        assert_eq!(opposite.median, 0.0);
+        assert_eq!(opposite.q1, -5e307);
+        assert_eq!(opposite.q3, 5e307);
     }
 
     #[test]

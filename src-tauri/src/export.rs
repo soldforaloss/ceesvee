@@ -88,7 +88,7 @@ fn write_rows<W: Write>(
     out: &mut W,
     ctx: Option<&JobCtx>,
 ) -> AppResult<u64> {
-    let delimiter = util::delimiter_to_byte(&opts.delimiter);
+    let delimiter = util::checked_delimiter(&opts.delimiter)?;
     let quote_style = quote_style_of(opts);
     let terminator = terminator_of(opts);
     let target = encoding::from_name(&opts.encoding);

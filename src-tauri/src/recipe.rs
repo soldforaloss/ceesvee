@@ -8,7 +8,7 @@
 //! overwritten unless the run explicitly allows it. A dry run performs no
 //! writes at all.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -216,17 +216,41 @@ pub fn validate_batch(options: &BatchOptions, profiles: &[FileProfile]) -> AppRe
             _ => {}
         }
     }
-    // Every input must render a distinct output name.
-    let mut names: Vec<String> = Vec::with_capacity(options.files.len());
-    for file in &options.files {
+    // An in-place update is allowed with overwrite, but one worker must
+    // never replace a different worker's input before it is processed.
+    let mut inputs = HashMap::new();
+    if options.overwrite {
+        for (i, file) in options.files.iter().enumerate() {
+            // Unavailable inputs are reported individually by process_file.
+            if let Ok(path) = std::fs::canonicalize(file) {
+                inputs.insert(path, i);
+            }
+        }
+    }
+    let mut names = HashSet::with_capacity(options.files.len());
+    for (i, file) in options.files.iter().enumerate() {
         let name = render_name(&options.filename_template, Path::new(file))?;
-        if names.contains(&name) {
+        let key = if cfg!(any(windows, target_os = "macos")) {
+            use unicode_normalization::UnicodeNormalization;
+            name.to_uppercase().nfc().collect()
+        } else {
+            name.clone()
+        };
+        if !names.insert(key) {
             return Err(AppError::invalid(format!(
                 "two inputs render the same output name ({name}) — include \
                  {{name}} in the template"
             )));
         }
-        names.push(name);
+        let dest = Path::new(&options.output_dir).join(&name);
+        if options.overwrite && dest.try_exists()? {
+            let target = std::fs::canonicalize(dest)?;
+            if inputs.get(&target).is_some_and(|&other| other != i) {
+                return Err(AppError::invalid(format!(
+                    "the output {name} would replace another input — choose a different folder or template"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -259,7 +283,8 @@ fn process_file(
         delimiter: reparse
             .as_ref()
             .and_then(|(d, _, _)| d.as_deref())
-            .map(util::delimiter_to_byte),
+            .map(util::checked_delimiter)
+            .transpose()?,
         encoding: reparse
             .as_ref()
             .and_then(|(_, e, _)| e.as_deref())
@@ -357,7 +382,7 @@ fn process_file(
             } => {
                 let name = render_name(&options.filename_template, input)?;
                 let dest = Path::new(&options.output_dir).join(&name);
-                if dest.exists() && !options.overwrite {
+                if !options.overwrite && dest.try_exists()? {
                     skipped_existing = true;
                     output = Some(dest);
                     steps_applied += 1;
@@ -365,32 +390,30 @@ fn process_file(
                 }
                 output = Some(dest.clone());
                 if !options.dry_run {
-                    // Stage-and-rename so a cancelled/failed write never
-                    // leaves a half-written output behind. The staging name
-                    // APPENDS to the full output name ("a.csv.ceesvee-partial")
-                    // — with_extension would collapse "a.csv" and "a.tsv"
-                    // onto one staging path, letting parallel workers
-                    // truncate or steal each other's temp file.
-                    let staging = {
-                        let mut name = dest
-                            .file_name()
-                            .map(|n| n.to_os_string())
-                            .unwrap_or_default();
-                        name.push(".ceesvee-partial");
-                        dest.with_file_name(name)
-                    };
-                    let result = (|| -> AppResult<()> {
-                        let file = std::fs::File::create(&staging)?;
+                    let write = |file: &mut std::fs::File| -> AppResult<u64> {
                         let mut writer = std::io::BufWriter::new(file);
-                        export::write_document(&doc, export_options, &mut writer, Some(ctx))?;
+                        let bytes =
+                            export::write_document(&doc, export_options, &mut writer, Some(ctx))?;
                         writer.flush()?;
-                        drop(writer);
-                        std::fs::rename(&staging, &dest)?;
-                        Ok(())
-                    })();
-                    if let Err(e) = result {
-                        let _ = std::fs::remove_file(&staging);
-                        return Err(e);
+                        ctx.check()?;
+                        Ok(bytes)
+                    };
+                    if options.overwrite {
+                        crate::save::atomic_write(&dest, export_options.backup, write)?;
+                    } else {
+                        // Reserve a unique staging file, then check again at
+                        // commit in case a destination appeared mid-export.
+                        let mut staging =
+                            tempfile::Builder::new().tempfile_in(&options.output_dir)?;
+                        write(staging.as_file_mut())?;
+                        staging.as_file().sync_all()?;
+                        match staging.persist_noclobber(&dest) {
+                            Ok(_) => {}
+                            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                skipped_existing = true;
+                            }
+                            Err(e) => return Err(e.error.into()),
+                        }
                     }
                 }
             }
@@ -525,8 +548,7 @@ pub fn run_batch(
     })
 }
 
-/// Finished batch reports, keyed by job id (pruned opportunistically: a
-/// bounded number of recent reports is kept).
+/// Finished batch reports, retained by job id until the UI consumes them.
 #[derive(Default)]
 pub struct RecipeCache(std::sync::Arc<Mutex<std::collections::HashMap<u64, BatchReport>>>);
 
@@ -535,8 +557,8 @@ impl RecipeCache {
         std::sync::Arc::clone(&self.0)
     }
 
-    pub fn get(&self, job_id: u64) -> Option<BatchReport> {
-        self.0.lock().ok()?.get(&job_id).cloned()
+    pub fn get(&self, job_id: u64, consume: Option<bool>) -> Option<BatchReport> {
+        crate::job::read_result(&self.0, job_id, consume)
     }
 }
 
@@ -621,6 +643,24 @@ mod tests {
     }
 
     #[test]
+    fn batch_cannot_overwrite_another_input_before_it_is_processed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_input(dir.path(), "a.csv", "n\n1\n");
+        let b = write_input(dir.path(), "a_out.csv", "n\n2\n");
+        let mut options = batch(
+            vec![a.display().to_string(), b.display().to_string()],
+            dir.path(),
+            vec![RecipeStep::Export {
+                options: export_options(),
+            }],
+        );
+        options.overwrite = true;
+        options.concurrency = 1;
+        assert!(run(&options).is_err());
+        assert_eq!(std::fs::read_to_string(b).unwrap(), "n\n2\n");
+    }
+
+    #[test]
     fn dry_run_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
@@ -662,6 +702,54 @@ mod tests {
             "existing",
             "the existing file is untouched"
         );
+    }
+
+    #[test]
+    fn exporting_keeps_unrelated_partial_files_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_input(dir.path(), "a.csv", "a\nx\n");
+        let unrelated = write_input(dir.path(), "a_out.csv.ceesvee-partial", "keep me");
+        let options = batch(
+            vec![a.display().to_string()],
+            dir.path(),
+            vec![RecipeStep::Export {
+                options: export_options(),
+            }],
+        );
+        assert_eq!(run(&options).unwrap().ok, 1);
+        assert_eq!(std::fs::read_to_string(unrelated).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn missing_filter_columns_fail_without_replacing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_input(dir.path(), "a.csv", "a\nx\n");
+        let dest = write_input(dir.path(), "a_out.csv", "keep me");
+        let mut options = batch(
+            vec![a.display().to_string()],
+            dir.path(),
+            vec![
+                RecipeStep::Filter {
+                    spec: FilterGroup {
+                        conjunction: crate::dto::Conjunction::And,
+                        nodes: vec![crate::dto::FilterNode::Condition(
+                            crate::dto::FilterCondition {
+                                column: 1,
+                                op: crate::dto::FilterOp::Equals,
+                                value: "x".into(),
+                                case_sensitive: false,
+                            },
+                        )],
+                    },
+                },
+                RecipeStep::Export {
+                    options: export_options(),
+                },
+            ],
+        );
+        options.overwrite = true;
+        assert!(run(&options).is_err());
+        assert_eq!(std::fs::read_to_string(dest).unwrap(), "keep me");
     }
 
     #[test]

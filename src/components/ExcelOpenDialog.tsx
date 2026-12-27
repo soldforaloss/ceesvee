@@ -73,7 +73,7 @@ export function ExcelOpenDialog() {
 
   if (!st) return null;
 
-  const preview = st.preview;
+  const preview = optionsKey === scannedKey && !st.previewError ? st.preview : null;
   const importing = derive?.kind === "excelImport";
   const scanning = st.previewJobId != null;
   const inspecting = st.workbook === null && st.inspectJobId != null;
@@ -91,7 +91,7 @@ export function ExcelOpenDialog() {
   const canImport =
     !!source &&
     rangeValid &&
-    !importing &&
+    !derive &&
     !scanning &&
     preview != null &&
     preview.columnCount > 0 &&

@@ -33,7 +33,7 @@ export default defineConfig(async () => ({
   envPrefix: ["VITE_", "TAURI_ENV_*"],
 
   build: {
-    // Tauri uses Chromium on Windows/Linux and WebKit on macOS.
+    // Tauri uses WebView2 on Windows and WebKit on Linux and macOS.
     target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari13",
     minify: !process.env.TAURI_ENV_DEBUG ? "esbuild" : false,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,

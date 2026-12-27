@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { registry } from "../lib/commands";
+import { bindingLabel } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
-import { useActiveMeta, useStore } from "../store/useStore";
+import { hasUnsavedChanges, useActiveMeta, useStore } from "../store/useStore";
 import {
   BarChart,
   Bookmark,
@@ -46,7 +48,9 @@ export function Toolbar() {
   const setModal = useStore((s) => s.setModal);
   const theme = useStore((s) => s.theme);
   const recent = useStore((s) => s.recent);
-  const [recentOpen, setRecentOpen] = useState(false);
+  const canReopen = useStore((s) => s.closedPaths.length > 0);
+  const saving = useStore((s) => s.saving);
+  const hasChanges = useStore((s) => s.tabs.some((tab) => hasUnsavedChanges(s, tab)));
   const [moreOpen, setMoreOpen] = useState(false);
 
   const [projectOpen, setProjectOpen] = useState(false);
@@ -82,11 +86,13 @@ export function Toolbar() {
   const hasDoc = meta !== null;
   // Indexed read-only documents (F10): every mutating tool is disabled; the
   // analysis tools (find, filter, diagnostics, explorer, export, …) stay live.
-  const readOnly = meta?.backing === "indexedReadOnly";
+  const readOnly = meta?.backing === "indexedReadOnly" || !!meta?.follow;
 
   const addRow = () => {
     const { selectedRows } = useStore.getState();
-    const at = selectedRows.length ? Math.max(...selectedRows) + 1 : (meta?.rowCount ?? 0);
+    const at = selectedRows.length
+      ? selectedRows.reduce((a, b) => Math.max(a, b)) + 1
+      : (meta?.rowCount ?? 0);
     void insertRows(at, 1);
   };
 
@@ -220,30 +226,17 @@ export function Toolbar() {
       </Tool>
 
       <div className="relative flex">
-        <Tool title="Open (Ctrl+O)" onClick={() => void openDialog()}>
+        <Tool title="Open one or more files (Ctrl+O)" onClick={() => void openDialog()}>
           <FolderOpen />
         </Tool>
-        <button
-          title="Recent files"
-          onClick={() => setRecentOpen((o) => !o)}
-          disabled={recent.length === 0}
-          className="flex items-center rounded px-0.5 text-zinc-500 hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-700"
-        >
-          <ChevronDown className="h-3.5 w-3.5" />
-        </button>
-        {recentOpen && recent.length > 0 && (
-          <div
-            className="absolute left-0 top-10 z-40 w-80 overflow-hidden rounded-lg border border-zinc-200 bg-white py-1 text-sm shadow-xl dark:border-zinc-700 dark:bg-zinc-800"
-            onMouseLeave={() => setRecentOpen(false)}
-          >
+        <FileMenu title="Recent files" disabled={!canReopen && !recent.length}>
+          <FileCommand id="file.reopenClosed" disabled={!canReopen} />
+          <div className="border-y border-zinc-200 dark:border-zinc-700">
             {recent.map((path) => (
               <button
                 key={path}
-                onClick={() => {
-                  setRecentOpen(false);
-                  void openPath(path);
-                }}
-                className="block w-full truncate px-3 py-1.5 text-left text-zinc-700 hover:bg-zinc-100 dark:text-zinc-200 dark:hover:bg-zinc-700"
+                onClick={() => void openPath(path)}
+                className="block w-full truncate px-3 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-700"
                 dir="rtl"
                 title={path}
               >
@@ -251,16 +244,23 @@ export function Toolbar() {
               </button>
             ))}
           </div>
-        )}
+          <FileCommand id="file.clearRecent" />
+        </FileMenu>
       </div>
 
-      <Tool
-        title={readOnly ? "Read-only (indexed) — use Export instead" : "Save (Ctrl+S)"}
-        onClick={() => void saveActive(false)}
-        disabled={!hasDoc || readOnly}
-      >
-        <Save />
-      </Tool>
+      <div className="relative flex">
+        <Tool
+          title={readOnly ? "Read-only — use Export instead" : "Save (Ctrl+S)"}
+          onClick={() => void saveActive(false)}
+          disabled={!hasDoc || readOnly || !!saving}
+        >
+          <Save />
+        </Tool>
+        <FileMenu title="Save options" disabled={!hasDoc || !!saving}>
+          <FileCommand id="file.saveAs" disabled={readOnly} />
+          <FileCommand id="file.saveAll" disabled={!hasChanges} />
+        </FileMenu>
+      </div>
 
       <Divider />
 
@@ -351,7 +351,7 @@ export function Toolbar() {
         <Redo />
       </Tool>
 
-      <div className="hidden items-center gap-1 md:flex">
+      <div className="hidden items-center gap-1 min-[1080px]:flex">
         <Divider />
         {rowColumnTools.map((t) => (
           <Tool
@@ -378,7 +378,7 @@ export function Toolbar() {
         ))}
       </div>
 
-      <div className="flex items-center gap-1 md:hidden">
+      <div className="flex items-center gap-1 min-[1080px]:hidden">
         <Divider />
         <div className="relative flex">
           <Tool title="More tools" onClick={() => setMoreOpen((o) => !o)} active={moreOpen}>
@@ -386,7 +386,7 @@ export function Toolbar() {
           </Tool>
           {moreOpen && (
             <div
-              className="absolute left-0 top-10 z-40 w-60 overflow-hidden rounded-lg border border-zinc-200 bg-white py-1 text-sm shadow-xl dark:border-zinc-700 dark:bg-zinc-800"
+              className="absolute left-0 top-10 z-40 max-h-[calc(100vh-4rem)] w-60 overflow-auto rounded-lg border border-zinc-200 bg-white py-1 text-sm shadow-xl dark:border-zinc-700 dark:bg-zinc-800"
               onMouseLeave={() => setMoreOpen(false)}
             >
               <MenuGroup
@@ -408,6 +408,85 @@ export function Toolbar() {
       <Tool title="Toggle theme" onClick={cycleTheme}>
         {theme === "dark" ? <Sun /> : <Moon />}
       </Tool>
+    </div>
+  );
+}
+
+function FileCommand({ id, disabled }: { id: string; disabled?: boolean }) {
+  const shortcut = useStore((s) => registry.bindings(s.settings?.shortcutOverrides).byId.get(id));
+  const command = registry.byId(id);
+  if (!command) return null;
+  return (
+    <button
+      disabled={disabled}
+      onClick={() => command.run()}
+      className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-zinc-100 disabled:opacity-40 dark:hover:bg-zinc-700"
+    >
+      {command.title}
+      {shortcut && (
+        <kbd className="text-xs text-zinc-500 dark:text-zinc-400">{bindingLabel(shortcut)}</kbd>
+      )}
+    </button>
+  );
+}
+
+function FileMenu({
+  title,
+  disabled,
+  children,
+}: {
+  title: string;
+  disabled: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    if (disabled) {
+      setOpen(false);
+      return;
+    }
+    const outside = (event: Event) => {
+      if (!menu.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setOpen(false);
+      trigger.current?.focus();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open, disabled]);
+  return (
+    <div ref={menu} className="flex">
+      <button
+        ref={trigger}
+        title={title}
+        aria-expanded={open && !disabled}
+        onClick={() => setOpen((o) => !o)}
+        disabled={disabled}
+        className="flex items-center rounded px-0.5 text-zinc-500 hover:bg-zinc-200 disabled:opacity-30 dark:hover:bg-zinc-700"
+      >
+        <ChevronDown className="h-3.5 w-3.5" />
+      </button>
+      {open && !disabled && (
+        <div
+          onClick={(event) => {
+            if ((event.target as Element).closest("button")) setOpen(false);
+          }}
+          className="absolute left-0 top-10 z-40 max-h-[calc(100vh-4rem)] w-80 overflow-auto rounded-lg border border-zinc-200 bg-white py-1 text-sm text-zinc-700 shadow-xl dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+        >
+          {children}
+        </div>
+      )}
     </div>
   );
 }

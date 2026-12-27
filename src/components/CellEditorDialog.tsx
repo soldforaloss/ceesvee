@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { useEffect, useMemo, useState } from "react";
 
 import { containsNul, countLines, escapeCellText, utf8ByteLength } from "../lib/cellText";
+import { shortcutCommand } from "../lib/commandDefs";
 import { gateCellEdit } from "../lib/schema";
+import { bindingFromEvent } from "../lib/shortcuts";
 import * as api from "../lib/tauri";
 import { useActiveMeta, useStore } from "../store/useStore";
 import type { CellEditValidation } from "../types";
@@ -35,9 +38,8 @@ export function CellEditorDialog() {
   const [isJson, setIsJson] = useState(false);
   // F31: the declared-schema verdict on the current value (debounced).
   const [schemaCheck, setSchemaCheck] = useState<CellEditValidation | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const readOnly = meta?.backing === "indexedReadOnly";
+  const readOnly = meta?.backing === "indexedReadOnly" || !!meta?.follow;
 
   // Fetch the full value whenever a target cell is set.
   useEffect(() => {
@@ -53,7 +55,6 @@ export function CellEditorDialog() {
         if (cancelled) return;
         setValue(content);
         setOriginal(content);
-        setTimeout(() => textareaRef.current?.focus(), 0);
       })
       .catch((e) => !cancelled && setError(String(e)));
     return () => {
@@ -116,8 +117,17 @@ export function CellEditorDialog() {
   // F31 strict/advisory gate: strict blocks the commit, advisory only warns.
   const gate = gateCellEdit(schemaCheck);
 
-  const save = async () => {
-    if (value === null || readOnly) return;
+  const save = async (command?: "file.save" | "file.saveAs" | "file.saveAll") => {
+    if (saving || value === null || readOnly) return;
+    const finish = () => {
+      close();
+      if (command === "file.saveAll") void useStore.getState().saveAllTabs();
+      else if (command) void useStore.getState().saveActive(command === "file.saveAs");
+    };
+    if (!dirty) {
+      finish();
+      return;
+    }
     if (hasNul) {
       setError("The value contains a NUL character, which cannot be stored — remove it first.");
       return;
@@ -128,17 +138,23 @@ export function CellEditorDialog() {
       // strict mode blocks an invalid edit here, with an inline reason, before
       // it reaches the backend. Advisory mode records the issue on commit.
       const verdict = await api.validateCellEdit(meta.id, target.col, value);
+      // The target may have closed or changed while validation was running.
+      const stillEditing = () => {
+        const state = useStore.getState();
+        return state.activeId === meta.id && state.cellEditor === target;
+      };
+      if (!stillEditing()) return;
       if (gateCellEdit(verdict).block) {
         setError(gateCellEdit(verdict).message ?? "Value rejected by the column's strict schema.");
         setSaving(false);
         return;
       }
       // One undo step: the ordinary set_cell path.
-      await setCell(target.row, target.col, value);
+      if (!(await setCell(target.row, target.col, value))) return;
       // The windowed grid cache still holds the old value (set_cell only
       // refreshes metadata); invalidate it so the saved cell repaints.
       useStore.getState().invalidateGrid();
-      close();
+      if (stillEditing()) finish();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -148,7 +164,7 @@ export function CellEditorDialog() {
 
   const copyEscaped = async () => {
     try {
-      await navigator.clipboard.writeText(mode === "escaped" ? escaped : (value ?? ""));
+      await writeText(mode === "escaped" ? escaped : (value ?? ""));
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
     } catch (e) {
@@ -170,10 +186,20 @@ export function CellEditorDialog() {
         className="flex max-h-[86vh] min-h-[320px] w-[640px] max-w-[94vw] resize flex-col overflow-auto rounded-xl border border-zinc-200 bg-white p-3 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900"
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
             close();
+            return;
+          }
+          const id = shortcutCommand(e.nativeEvent)?.id;
+          const command =
+            id === "file.save" || id === "file.saveAs" || id === "file.saveAll" ? id : undefined;
+          if (command || bindingFromEvent(e.nativeEvent) === "mod+enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.repeat) void save(command);
           }
         }}
       >
@@ -183,7 +209,7 @@ export function CellEditorDialog() {
           </span>
           {readOnly && (
             <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">
-              Read-only (indexed)
+              Read-only ({meta.follow ? "following" : "indexed"})
             </span>
           )}
           <span className="flex-1" />
@@ -210,9 +236,10 @@ export function CellEditorDialog() {
 
         {value !== null && mode === "rendered" && (
           <textarea
-            ref={textareaRef}
+            autoFocus
+            aria-label="Cell value"
             value={value}
-            readOnly={readOnly}
+            readOnly={readOnly || saving}
             onChange={(e) => setValue(e.target.value)}
             spellCheck={false}
             className="min-h-40 flex-1 resize-none rounded border border-zinc-200 bg-white p-2 font-mono text-sm outline-none focus:border-violet-500 dark:border-zinc-700 dark:bg-zinc-950"
@@ -250,6 +277,7 @@ export function CellEditorDialog() {
           )}
           <button
             onClick={() => void copyEscaped()}
+            disabled={value === null}
             className="rounded border border-zinc-200 px-2 py-1 hover:border-violet-400 dark:border-zinc-700"
           >
             {copied ? "Copied" : mode === "escaped" ? "Copy escaped" : "Copy"}

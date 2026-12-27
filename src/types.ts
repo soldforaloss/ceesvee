@@ -836,6 +836,8 @@ export type CopyFormat =
 /** Paste Special options (F14) — a closed, validated set. */
 export interface PasteSpecialOptions {
   mode: "overwrite" | "insertRows";
+  /** Physical columns in display order. Omitted for an unmodified view. */
+  columns?: number[];
   transpose?: boolean;
   skipBlanks?: boolean;
   trim?: boolean;
@@ -859,6 +861,9 @@ export interface PastePreview {
 export interface RowsResponse {
   start: number;
   rows: string[][];
+  /** Source record numbers for sorted or filtered pages. */
+  records?: number[];
+  /** Empty when the document has no marked cells, otherwise parallel to rows. */
   dirty: boolean[][];
 }
 
@@ -906,6 +911,9 @@ export interface FindOptions {
   caseSensitive?: boolean;
   wholeCell?: boolean;
   selection?: CellRect;
+  /** Disjoint source columns within a selection, in increasing order. */
+  columns?: number[];
+  expectedRevision?: number;
   /** Stop after this many matches (used for indexed documents). */
   limit?: number;
 }
@@ -915,6 +923,9 @@ export interface FindMatch {
   col: number;
 }
 
+/** One row-major offset per hit. Very large coordinates use explicit pairs. */
+export type FindMatches = { stride: number; cells: number[] } | FindMatch[];
+
 export interface ReplaceResult {
   replaced: number;
   meta: DocumentMeta;
@@ -923,7 +934,7 @@ export interface ReplaceResult {
 export interface SelectionStats {
   count: number;
   numericCount: number;
-  sum: number;
+  sum: number | null;
   avg: number | null;
   min: number | null;
   max: number | null;
@@ -2309,7 +2320,7 @@ export interface ProjectSections {
   layout?: ProjectLayoutSection | null;
   /** F36 saved query definitions (sql + typed params + source refs). Never
    * results, never auto-run — loading a project stores them verbatim. */
-  queries?: SavedQuery[];
+  queries?: Partial<SavedQuery>[]; // Rust omits empty strings and arrays.
   [section: string]: unknown;
 }
 
@@ -2808,6 +2819,7 @@ export interface TagCellSample {
 /** Preview of copying a tag into a column (revision-guarded on apply). */
 export interface TagToColumnPreview {
   revision: number;
+  annotationsRevision: number;
   tag: string;
   rowsAffected: number;
   ambiguousSkipped: number;

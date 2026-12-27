@@ -127,13 +127,7 @@ fn matches_detector(value: &str, detector: &PiiDetector, custom: Option<&Regex>)
         }
         PiiDetector::Ssn => is_ssn(value),
         PiiDetector::PaymentCard => is_payment_card(value),
-        PiiDetector::Custom { .. } => custom
-            .map(|re| {
-                re.find(value)
-                    .map(|m| m.start() == 0 && m.end() == value.len())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false),
+        PiiDetector::Custom { .. } => custom.is_some_and(|re| re.is_match(value)),
     }
 }
 
@@ -149,7 +143,7 @@ pub fn mask_value(value: &str, detector: &PiiDetector) -> String {
         }
     }
     let chars: Vec<char> = value.chars().collect();
-    let visible = chars.len().min(4).min(chars.len().saturating_sub(1).max(1));
+    let visible = chars.len().saturating_sub(1).min(4);
     let masked = "•".repeat(chars.len().saturating_sub(visible));
     let tail: String = chars[chars.len() - visible..].iter().collect();
     format!("{masked}{tail}")
@@ -166,7 +160,7 @@ fn compile_customs(detectors: &[PiiDetector]) -> AppResult<HashMap<usize, Regex>
     let mut map = HashMap::new();
     for (i, d) in detectors.iter().enumerate() {
         if let PiiDetector::Custom { pattern, .. } = d {
-            let re = Regex::new(pattern)
+            let re = Regex::new(&format!(r"\A(?:{pattern})\z"))
                 .map_err(|e| AppError::invalid(format!("invalid custom pattern: {e}")))?;
             map.insert(i, re);
         }
@@ -217,6 +211,9 @@ pub struct SensitivityFlag {
 #[serde(rename_all = "camelCase")]
 pub struct PiiReport {
     pub revision: u64,
+    // Dictionary edits do not change the document's data revision.
+    #[serde(skip)]
+    dictionary_revision: u64,
     pub scanned_rows: usize,
     pub total_matches: usize,
     pub findings: Vec<PiiFinding>,
@@ -229,14 +226,15 @@ pub struct PiiReport {
 pub fn scan(doc: &Document, spec: &PiiSpec, ctx: &JobCtx) -> AppResult<PiiReport> {
     validate(doc, spec)?;
     let customs = compile_customs(&spec.detectors)?;
-    let rows = resolve_scope(doc, &spec.scope)?.rows;
+    let scope = resolve_scope(doc, &spec.scope)?;
+    let rows = scope.rows;
     ctx.set_total(rows.len() as u64);
 
     let mut counts: HashMap<(usize, usize), (usize, Vec<String>)> = HashMap::new();
     let mut pending = 0u64;
     doc.visit_rows_at(&rows, &mut |_, row| {
-        for (c, cell) in row.iter().enumerate() {
-            let trimmed = cell.trim();
+        for &c in &scope.cols {
+            let trimmed = row.get(c).map(|v| v.trim()).unwrap_or_default();
             if trimmed.is_empty() {
                 continue;
             }
@@ -293,6 +291,7 @@ pub fn scan(doc: &Document, spec: &PiiSpec, ctx: &JobCtx) -> AppResult<PiiReport
 
     Ok(PiiReport {
         revision: doc.revision(),
+        dictionary_revision: doc.dictionary_revision(),
         scanned_rows: rows.len(),
         total_matches: findings.iter().map(|f| f.count).sum(),
         findings,
@@ -405,7 +404,13 @@ pub fn redaction_changes(
     }
     let customs = compile_customs(&spec.detectors)?;
     let custom = customs.get(&detector);
-    let rows = resolve_scope(doc, &spec.scope)?.rows;
+    let scope = resolve_scope(doc, &spec.scope)?;
+    if !scope.cols.contains(&column) {
+        return Err(AppError::invalid(
+            "the redaction column is outside the scan selection",
+        ));
+    }
+    let rows = scope.rows;
 
     // Resolve the salt once so every value in this run shares it.
     let salt = match action {
@@ -419,7 +424,7 @@ pub fn redaction_changes(
     let mut changes: Vec<(usize, usize, String)> = Vec::new();
     let mut remove_rows: Vec<usize> = Vec::new();
     let mut examples: Vec<(String, String)> = Vec::new();
-    let remove_column = matches!(action, RedactionAction::RemoveColumn).then_some(column);
+    let mut remove_column = None;
 
     doc.visit_rows_at(&rows, &mut |r, row| {
         let cell = row.get(column).map(String::as_str).unwrap_or("");
@@ -428,14 +433,22 @@ pub fn redaction_changes(
             return Ok(true);
         }
         match action {
-            RedactionAction::RemoveColumn => {} // handled structurally
+            RedactionAction::RemoveColumn => remove_column = Some(column),
             RedactionAction::RemoveRows => remove_rows.push(r),
             _ => {
                 let after = match action {
                     RedactionAction::FixedReplacement { replacement } => replacement.clone(),
                     RedactionAction::KeepLast { n } => {
                         let chars: Vec<char> = trimmed.chars().collect();
-                        let keep = (*n).min(chars.len());
+                        let keep = *n;
+                        if keep >= chars.len()
+                            || (matches!(det, PiiDetector::PaymentCard | PiiDetector::PhoneNumber)
+                                && !chars[..chars.len() - keep].iter().any(char::is_ascii_digit))
+                        {
+                            return Err(AppError::invalid(
+                                "keep fewer characters so each matching value is masked",
+                            ));
+                        }
                         let tail: String = chars[chars.len() - keep..].iter().collect();
                         format!("{}{tail}", "•".repeat(chars.len() - keep))
                     }
@@ -454,6 +467,11 @@ pub fn redaction_changes(
         Ok(true)
     })?;
 
+    if matches!(action, RedactionAction::RemoveColumn) && remove_column.is_none() {
+        return Err(AppError::invalid(
+            "no matching values in the column to remove",
+        ));
+    }
     let preview = RedactionPreview {
         revision: doc.revision(),
         cells_affected: changes.len(),
@@ -481,8 +499,16 @@ impl PiiCache {
         Arc::clone(&self.0)
     }
 
-    pub fn get(&self, doc_id: u64) -> Option<CachedPii> {
-        self.0.lock().ok()?.get(&doc_id).cloned()
+    pub fn get(&self, doc: &Document) -> Option<CachedPii> {
+        self.0
+            .lock()
+            .ok()?
+            .get(&doc.id)
+            .filter(|(_, report)| {
+                report.revision == doc.revision()
+                    && report.dictionary_revision == doc.dictionary_revision()
+            })
+            .cloned()
     }
 
     pub fn remove(&self, doc_id: u64) {
@@ -520,6 +546,42 @@ mod tests {
     const VALID_CARD: &str = "4111 1111 1111 1111";
     // Same digits with the last one changed: Luhn-invalid.
     const INVALID_CARD: &str = "4111 1111 1111 1112";
+
+    #[test]
+    fn whole_cell_custom_matches_are_masked_even_for_short_values() {
+        let d = doc("value\na\nab\nabc\n");
+        let s = spec(vec![PiiDetector::Custom {
+            name: "code".into(),
+            pattern: "a|ab".into(),
+        }]);
+        let r = run(&d, &s);
+        assert_eq!(r.total_matches, 2);
+        assert_eq!(r.findings[0].samples, ["•", "•b"]);
+        let redacted = redaction_changes(&d, &s, 0, 0, &RedactionAction::FullMask).unwrap();
+        assert_eq!(redacted.changes.len(), 2);
+    }
+
+    #[test]
+    fn keep_last_rejects_exposing_a_whole_identifier() {
+        let d = doc(&format!("card\n{VALID_CARD}\n"));
+        let s = spec(vec![PiiDetector::PaymentCard]);
+        assert!(redaction_changes(&d, &s, 0, 0, &RedactionAction::KeepLast { n: 19 }).is_err());
+    }
+
+    #[test]
+    fn redaction_requires_a_matching_finding_in_scope() {
+        let d = doc("contact,other,extra\na@b.co,c@d.com,no\n");
+        let mut s = spec(vec![PiiDetector::Email]);
+        s.scope = ExportScope::SelectedColumns {
+            columns: vec![1, 2],
+        };
+        let r = run(&d, &s);
+        assert_eq!(r.total_matches, 1);
+        assert_eq!(r.findings[0].column, 1);
+        for col in [0, 2] {
+            assert!(redaction_changes(&d, &s, 0, col, &RedactionAction::RemoveColumn).is_err());
+        }
+    }
 
     #[test]
     fn luhn_invalid_card_like_numbers_are_never_classified() {
@@ -664,12 +726,63 @@ mod tests {
     }
 
     #[test]
+    fn structural_redactions_clear_stale_row_and_sort_indices() {
+        let spec = spec(vec![PiiDetector::Email]);
+        for action in [RedactionAction::RemoveRows, RedactionAction::RemoveColumn] {
+            let mut d = doc("email,x\nuser@example.com,1\nplain,2\n");
+            d.set_filter(vec![0, 1]).unwrap();
+            d.set_view_sort(vec![crate::dto::SortKey {
+                column: 1,
+                descending: true,
+            }])
+            .unwrap();
+            let changes = redaction_changes(&d, &spec, 0, 0, &action).unwrap();
+            if let Some(col) = changes.remove_column {
+                d.delete_columns(vec![col]).unwrap();
+            } else {
+                d.delete_rows(changes.remove_rows).unwrap();
+            }
+            assert_eq!(d.visible_len(), d.n_rows());
+            assert!(d.filter_view().is_none());
+            assert!(!d.view_sorted());
+        }
+    }
+
+    #[test]
     fn scan_never_mutates_or_dirties() {
         let d = doc("email,x\nuser@example.com,1\n");
         let before = d.revision();
         let _ = run(&d, &spec(vec![PiiDetector::Email]));
         assert_eq!(d.revision(), before);
         assert_eq!(d.rows()[0][0], "user@example.com");
+    }
+
+    #[test]
+    fn cache_rejects_stale_dictionary_flags_and_stale_data() {
+        use crate::dictionary::{DictionaryField, Sensitivity};
+        let mut d = doc("notes\nprivate\n");
+        let cache = PiiCache::default();
+        let s = spec(vec![PiiDetector::Email]);
+        let scan = |doc: &Document| {
+            let report = run(doc, &s);
+            cache
+                .share()
+                .lock()
+                .unwrap()
+                .insert(doc.id, (s.clone(), report));
+        };
+        scan(&d);
+        let first = cache.get(&d).unwrap().1;
+        assert!(first.sensitivity_flags.is_empty());
+        let mut field = DictionaryField::empty(d.column_ids()[0].clone());
+        field.sensitivity = Some(Sensitivity::Restricted);
+        d.set_dictionary_field(field);
+        assert_eq!(d.revision(), first.revision);
+        assert!(cache.get(&d).is_none());
+        scan(&d);
+        assert_eq!(cache.get(&d).unwrap().1.sensitivity_flags.len(), 1);
+        d.set_cells(vec![(0, 0, "changed".into())]).unwrap();
+        assert!(cache.get(&d).is_none());
     }
 
     #[test]

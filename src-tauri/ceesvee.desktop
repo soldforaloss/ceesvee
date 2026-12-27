@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories={{categories}}
+Comment={{comment}}
+Exec={{exec}} %F
+StartupWMClass=ceesvee
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application
+MimeType=text/csv;text/tab-separated-values;

@@ -1,5 +1,5 @@
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   METHOD_LABELS,
@@ -79,11 +79,13 @@ export function SamplingDialog({ onClose }: { onClose: () => void }) {
   const [writeManifest, setWriteManifest] = useState(true);
 
   const [preview, setPreview] = useState<SamplePreview | null>(null);
+  const previewRequest = useRef(0);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
 
   const seed = parseSeed(seedText);
-  const running = sample !== null;
+  const running = starting || sample !== null;
 
   // The dialog closes itself the moment a successful run finishes (the new
   // documents open underneath, or the files are on disk); a failure keeps it
@@ -170,8 +172,9 @@ export function SamplingDialog({ onClose }: { onClose: () => void }) {
     seed,
   });
   useEffect(() => {
+    previewRequest.current += 1;
     setPreview(null);
-  }, [previewKey]);
+  }, [previewKey, meta?.id]);
 
   const scopeTotal = useMemo(() => {
     if (!meta) return 0;
@@ -226,20 +229,23 @@ export function SamplingDialog({ onClose }: { onClose: () => void }) {
         })();
 
   const runPreview = async () => {
+    const request = ++previewRequest.current;
+    setPreview(null);
     setError(null);
     try {
       const result = await api.previewSample(meta.id, buildRequest(), meta.revision);
+      if (request !== previewRequest.current) return;
       setPreview(result);
       // The backend echoes the seed we sent; keep the field in exact sync.
       setSeedText(String(result.seed));
     } catch (e) {
-      setError(String(e));
-      setPreview(null);
+      if (request === previewRequest.current) setError(String(e));
     }
   };
 
   const run = async () => {
     if (seed == null) return;
+    setStarting(true);
     setError(null);
     clearSampleError();
     try {
@@ -248,6 +254,8 @@ export function SamplingDialog({ onClose }: { onClose: () => void }) {
       setSubmitted(true);
     } catch (e) {
       setError(String(e));
+    } finally {
+      setStarting(false);
     }
   };
 

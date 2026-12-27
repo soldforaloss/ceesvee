@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { aggregateNeedsColumn, normalizeAggregates, usesConcat } from "../lib/groupby";
 import * as api from "../lib/tauri";
@@ -43,9 +43,19 @@ export function GroupByDialog({ onClose }: { onClose: () => void }) {
   const [ordering, setOrdering] = useState<"byKey" | "byCountDesc" | "firstSeen">("byKey");
   const [separator, setSeparator] = useState(", ");
   const [preview, setPreview] = useState<GroupByPreview | null>(null);
+  const previewRequest = useRef(0);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const running = derive?.kind === "groupBy";
+  const running = starting || derive != null;
+  const invalidate = () => {
+    previewRequest.current += 1;
+    setPreview(null);
+  };
+
+  useEffect(() => {
+    invalidate();
+  }, [meta?.id, meta?.revision]);
 
   if (!meta) return null;
   const headers = meta.headers.map((h, i) => h || `Column ${i + 1}`);
@@ -62,25 +72,28 @@ export function GroupByDialog({ onClose }: { onClose: () => void }) {
     concatMaxLen: 2000,
   });
 
-  const invalidate = () => setPreview(null);
-
   const runPreview = async () => {
+    invalidate();
+    const request = previewRequest.current;
     setError(null);
     try {
-      setPreview(await api.previewGroupBy(meta.id, buildSpec(), meta.revision));
+      const next = await api.previewGroupBy(meta.id, buildSpec(), meta.revision);
+      if (request === previewRequest.current) setPreview(next);
     } catch (e) {
-      setError(String(e));
-      setPreview(null);
+      if (request === previewRequest.current) setError(String(e));
     }
   };
 
   const run = async () => {
+    setStarting(true);
     setError(null);
     try {
       const started = await api.startGroupBy(meta.id, buildSpec(), meta.revision);
       trackDerive(started.jobId, started.docId, "groupBy");
     } catch (e) {
       setError(String(e));
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -112,7 +125,7 @@ export function GroupByDialog({ onClose }: { onClose: () => void }) {
             title={!preview ? "Preview first" : undefined}
             className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
           >
-            {running ? "Grouping…" : "Group into a new document"}
+            {starting || derive?.kind === "groupBy" ? "Grouping…" : "Group into a new document"}
           </button>
         </>
       }
@@ -287,7 +300,7 @@ export function GroupByDialog({ onClose }: { onClose: () => void }) {
           <p className="text-xs text-red-600 dark:text-red-400">{error ?? deriveError}</p>
         )}
 
-        {running && derive && (
+        {derive?.kind === "groupBy" && (
           <div className="flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
             <span>
               grouping — {derive.processed.toLocaleString()}

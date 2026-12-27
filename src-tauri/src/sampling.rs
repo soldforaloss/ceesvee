@@ -451,18 +451,16 @@ fn read_range(
         let want = (count - read).min(DEFAULT_WINDOW as u64) as usize;
         let rows = source.read_rows(start + read, want, ctx)?;
         if rows.is_empty() {
-            break;
+            return Err(AppError::invalid(
+                "the source ended before all planned sample rows could be read",
+            ));
         }
         for (k, row) in rows.iter().enumerate() {
             if !f(start + read + k as u64, row)? {
                 return Ok(());
             }
         }
-        let got = rows.len() as u64;
-        read += got;
-        if (got as usize) < want {
-            break;
-        }
+        read += rows.len() as u64;
     }
     Ok(())
 }
@@ -662,6 +660,28 @@ pub fn render_fingerprint(fp: ContentFingerprint) -> String {
     }
 }
 
+/// Keep ordinary inputs byte-for-byte reproducible. Only scale weights when
+/// their sum would overflow, before calculating any partition boundaries.
+fn partition_weights(spec: &PartitionSpec) -> Vec<f64> {
+    let mut weights: Vec<f64> = spec.parts.iter().map(|p| p.weight).collect();
+    if !weights.iter().sum::<f64>().is_finite() {
+        let max = weights.iter().copied().fold(0.0, f64::max);
+        for w in &mut weights {
+            *w /= max;
+        }
+    }
+    weights
+}
+
+fn weighted_share(total: u64, weight: f64, sum: f64) -> f64 {
+    let product = total as f64 * weight;
+    if product.is_finite() {
+        product / sum
+    } else {
+        total as f64 * (weight / sum)
+    }
+}
+
 /// Largest-remainder apportionment of `total` across `weights`: the parts sum to
 /// exactly `total`, remainders broken deterministically (largest first, then
 /// lowest index).
@@ -674,7 +694,7 @@ fn largest_remainder(total: u64, weights: &[f64]) -> Vec<u64> {
     let mut remainders: Vec<(f64, usize)> = Vec::with_capacity(weights.len());
     let mut assigned = 0u64;
     for (i, &w) in weights.iter().enumerate() {
-        let exact = total as f64 * (w.max(0.0)) / sum;
+        let exact = weighted_share(total, w.max(0.0), sum);
         let floor = exact.floor();
         base.push(floor as u64);
         remainders.push((exact - floor, i));
@@ -1042,7 +1062,7 @@ pub fn plan_partition(
         ));
     }
 
-    let weights: Vec<f64> = spec.parts.iter().map(|p| p.weight).collect();
+    let weights = partition_weights(spec);
     let total = universe.len();
     let mut warnings = Vec::new();
     let mut buckets: Vec<Vec<u64>> = vec![Vec::new(); spec.parts.len()];
@@ -1232,14 +1252,15 @@ pub fn preview(
         }
         SamplePlan::Partitioning(spec) => {
             let plan = plan_partition(source, universe, spec, request.order, seed, ctx)?;
-            let weight_sum: f64 = spec.parts.iter().map(|p| p.weight).sum();
+            let weights = partition_weights(spec);
+            let weight_sum: f64 = weights.iter().sum();
             let projections = plan
                 .outputs
                 .iter()
-                .zip(spec.parts.iter())
-                .map(|(out, part)| OutputProjection {
+                .zip(weights)
+                .map(|(out, weight)| OutputProjection {
                     name: out.name.clone(),
-                    projected: (total as f64 * part.weight / weight_sum).round() as u64,
+                    projected: weighted_share(total, weight, weight_sum).round() as u64,
                     exact: out.indices.len() as u64,
                 })
                 .collect();
@@ -1325,6 +1346,7 @@ pub fn execute_to_derived(
         ctx.set_part((i + 1) as u32);
         ctx.set_message(format!("building '{}'", plan.name));
         ctx.flush_progress();
+        ctx.check()?;
         let mut builder = DerivedDocumentBuilder::new(
             headers.clone(),
             cache_root.clone(),
@@ -1381,22 +1403,14 @@ fn output_paths(dir: &Path, base: &str, plans: &[OutputPlan]) -> Vec<PathBuf> {
     plans
         .iter()
         .map(|plan| {
-            let base_label = crate::export_scope::sanitize_filename_part(&plan.name);
-            let mut label = base_label.clone();
-            let mut n = 1usize;
-            while !taken.insert(label.clone()) {
-                n += 1;
-                label = format!("{base_label}-{n}");
-            }
+            let label = crate::export_scope::unique_filename_part(&plan.name, &mut taken);
             dir.join(format!("{base}-{label}.csv"))
         })
         .collect()
 }
 
-/// Write every output plan to a CSV file through the atomic streaming sink,
-/// hash each file, and (optionally) write a JSON manifest. On ANY failure or
-/// cancellation, every file already committed by this run is removed, so a
-/// cancelled export never leaves incomplete outputs behind.
+/// Stage and hash all outputs before publishing them. Preserve the previous
+/// files until the entire set, including the optional manifest, is committed.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_to_export(
     source: &dyn TabularSource,
@@ -1412,69 +1426,73 @@ pub fn execute_to_export(
     method_label: &str,
     ctx: &JobCtx,
 ) -> AppResult<SampleManifest> {
+    if matches!(base_name.trim(), "" | "." | "..")
+        || base_name.contains(['/', '\\', ':'])
+        || base_name.chars().any(char::is_control)
+    {
+        return Err(AppError::invalid(
+            "enter a plain base file name without a path",
+        ));
+    }
+    ctx.check()?;
     ctx.set_total(plans.iter().map(|p| p.indices.len() as u64).sum());
     let paths = output_paths(dir, base_name, plans);
-    let mut committed: Vec<PathBuf> = Vec::with_capacity(plans.len());
+    let manifest_dest = write_manifest.then(|| manifest_path(dir, base_name));
+    crate::export_scope::protect_generated_paths(
+        source.source_path(),
+        paths
+            .iter()
+            .map(|path| (path.as_path(), options.backup))
+            .chain(manifest_dest.as_deref().map(|p| (p, BackupPolicy::None))),
+    )?;
+    let mut staged = crate::save::ExportSet::default();
+    let mut manifest_outputs = Vec::with_capacity(plans.len());
+    for (i, plan) in plans.iter().enumerate() {
+        ctx.set_part((i + 1) as u32);
+        ctx.set_message(format!("writing '{}'", plan.name));
+        ctx.flush_progress();
+        ctx.check()?;
+        let path = &paths[i];
 
-    let result = (|| -> AppResult<SampleManifest> {
-        let mut manifest_outputs = Vec::with_capacity(plans.len());
-        for (i, plan) in plans.iter().enumerate() {
-            ctx.set_part((i + 1) as u32);
-            ctx.set_message(format!("writing '{}'", plan.name));
-            ctx.flush_progress();
-            let path = paths[i].clone();
+        let mut sink = CsvSink::create(path, options)?;
+        sink.begin(&source.columns(), source.has_header_row())?;
+        read_indices(source, &plan.indices, Some(ctx), &mut |_abs, row| {
+            sink.write_rows(std::slice::from_ref(row), Some(ctx))?;
+            ctx.advance(1)?;
+            Ok(true)
+        })?;
+        let mut writer = sink.stage()?;
 
-            let mut sink = CsvSink::create(&path, options)?;
-            sink.begin(&source.columns(), source.has_header_row())?;
-            read_indices(source, &plan.indices, Some(ctx), &mut |_abs, row| {
-                sink.write_rows(std::slice::from_ref(row), Some(ctx))?;
-                ctx.advance(1)?;
-                Ok(true)
-            })?;
-            sink.finish()?;
-            committed.push(path.clone());
-
-            manifest_outputs.push(SampleManifestOutput {
-                name: plan.name.clone(),
-                file_name: path.file_name().map(|n| n.to_string_lossy().to_string()),
-                rows: plan.indices.len() as u64,
-                sha256: sha256_file(&path)?,
-            });
-        }
-
-        let manifest = SampleManifest {
-            method: method_label.to_string(),
-            seed,
-            source_fingerprint: render_fingerprint(source.fingerprint()),
-            scope,
-            order,
-            total_rows,
-            outputs: manifest_outputs,
-        };
-
-        if write_manifest {
-            let mpath = manifest_path(dir, base_name);
-            let json = serde_json::to_vec_pretty(&manifest)
-                .map_err(|e| AppError::Other(format!("manifest serialization failed: {e}")))?;
-            crate::save::atomic_write(&mpath, BackupPolicy::None, |file| {
-                use std::io::Write;
-                file.write_all(&json)?;
-                Ok(json.len() as u64)
-            })?;
-            committed.push(mpath);
-        }
-
-        Ok(manifest)
-    })();
-
-    if result.is_err() {
-        // Remove every file this run committed (the in-flight file's own
-        // staging is already cleaned by the sink's drop).
-        for path in &committed {
-            let _ = std::fs::remove_file(path);
-        }
+        manifest_outputs.push(SampleManifestOutput {
+            name: plan.name.clone(),
+            file_name: path.file_name().map(|n| n.to_string_lossy().to_string()),
+            rows: plan.indices.len() as u64,
+            sha256: sha256_file(writer.file_mut(), ctx)?,
+        });
+        staged.stage(writer)?;
     }
-    result
+
+    let manifest = SampleManifest {
+        method: method_label.to_string(),
+        seed,
+        source_fingerprint: render_fingerprint(source.fingerprint()),
+        scope,
+        order,
+        total_rows,
+        outputs: manifest_outputs,
+    };
+
+    if let Some(mpath) = manifest_dest {
+        let json = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| AppError::Other(format!("manifest serialization failed: {e}")))?;
+        use std::io::Write;
+        let mut writer = crate::save::AtomicWriter::create(&mpath, BackupPolicy::None)?;
+        writer.file_mut().write_all(&json)?;
+        staged.stage(writer)?;
+    }
+
+    staged.commit(ctx)?;
+    Ok(manifest)
 }
 
 /// `<dir>/<base>.sample-manifest.json`.
@@ -1484,12 +1502,13 @@ fn manifest_path(dir: &Path, base: &str) -> PathBuf {
 
 /// SHA-256 of a file's bytes, streamed so a large output is never fully
 /// buffered.
-fn sha256_file(path: &Path) -> AppResult<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+fn sha256_file(file: &mut std::fs::File, ctx: &JobCtx) -> AppResult<String> {
+    use std::io::{Read, Seek};
+    file.rewind()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        ctx.check()?;
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -2022,6 +2041,36 @@ mod tests {
     }
 
     #[test]
+    fn large_finite_weights_cannot_overflow_the_label_count() {
+        assert_eq!(largest_remainder(8, &[1e308, 1.0]), [8, 0]);
+    }
+
+    #[test]
+    fn large_equal_weights_preserve_all_rows_and_preview_counts() {
+        let mut spec = parts();
+        spec.parts.truncate(2);
+        for part in &mut spec.parts {
+            part.weight = 1e308;
+        }
+        let request = SampleRequest {
+            plan: SamplePlan::Partitioning(spec),
+            seed: Some(3),
+            scope: SampleScope::All,
+            order: SampleOrder::SourceOrder,
+            destination: SampleDestination::DerivedDocuments,
+        };
+        let p = preview(&mem(8, 1), &Universe::All(8), &request, 1, None).unwrap();
+        for out in p.outputs {
+            assert_eq!((out.projected, out.exact), (4, 4));
+        }
+    }
+
+    #[test]
+    fn missing_planned_rows_are_an_error_instead_of_a_silent_short_export() {
+        assert!(read_range(&mem(1, 1), 0, 2, None, &mut |_, _| Ok(true)).is_err());
+    }
+
+    #[test]
     fn weighted_partitions_are_disjoint_exact_and_cover_everything() {
         let s = mem(1000, 1);
         let u = Universe::All(1000);
@@ -2511,6 +2560,119 @@ mod tests {
     }
 
     // ----- cancellation cleanup --------------------------------------------
+
+    #[test]
+    fn base_name_cannot_escape_the_chosen_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("chosen");
+        std::fs::create_dir(&chosen).unwrap();
+        let (_r, c) = ctx();
+        let plans = [OutputPlan {
+            name: "one".into(),
+            indices: vec![0],
+        }];
+        let result = execute_to_export(
+            &mem(1, 1),
+            &plans,
+            &chosen,
+            "../outside",
+            &export_opts(),
+            true,
+            3,
+            SampleScope::All,
+            SampleOrder::SourceOrder,
+            1,
+            "head",
+            &c,
+        );
+        assert!(result.is_err());
+        assert!(!dir.path().join("outside.csv").exists());
+    }
+
+    #[test]
+    fn generated_sample_paths_cannot_replace_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = "id,name\n1,a\n2,b\n";
+        let plans = [OutputPlan {
+            name: "one".into(),
+            indices: vec![0],
+        }];
+        for name in ["sample.csv", "sample.sample-manifest.json"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, csv).unwrap();
+            let parsed = parse(csv.as_bytes(), &ParseSettings::default()).unwrap();
+            let doc = Document::from_parsed(1, Some(path.clone()), parsed, true);
+            let (_r, c) = ctx();
+            let result = execute_to_export(
+                &DocumentSource::new(&doc),
+                &plans,
+                dir.path(),
+                "sample",
+                &export_opts(),
+                true,
+                3,
+                SampleScope::All,
+                SampleOrder::SourceOrder,
+                2,
+                "head",
+                &c,
+            );
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), csv);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn partition_filenames_are_unique_on_case_insensitive_filesystems() {
+        let plans = ["A", "a", "a-2"].map(|name| OutputPlan {
+            name: name.into(),
+            indices: vec![],
+        });
+        assert_eq!(
+            output_paths(Path::new(""), "sample", &plans),
+            ["sample-A.csv", "sample-a-2.csv", "sample-a-2-2.csv"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn failed_export_preserves_originals_and_success_can_replace_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("split-a.csv");
+        let second = dir.path().join("split-b.csv");
+        std::fs::write(&first, "prior content").unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let plans = ["a", "b"].map(|name| OutputPlan {
+            name: name.into(),
+            indices: vec![0],
+        });
+        let run = || {
+            let (_r, c) = ctx();
+            execute_to_export(
+                &mem(1, 1),
+                &plans,
+                dir.path(),
+                "split",
+                &export_opts(),
+                true,
+                3,
+                SampleScope::All,
+                SampleOrder::SourceOrder,
+                1,
+                "partition",
+                &c,
+            )
+        };
+        assert!(run().is_err());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "prior content");
+        assert!(second.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        std::fs::remove_dir(&second).unwrap();
+        run().unwrap();
+        assert!(std::fs::read_to_string(&first).unwrap().contains("r0c0"));
+        assert!(second.is_file());
+    }
 
     #[test]
     fn cancelled_export_removes_all_committed_outputs() {

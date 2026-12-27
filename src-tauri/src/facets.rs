@@ -79,9 +79,9 @@ pub const MAX_BINS: usize = 100;
 pub const FACET_SAMPLE_ROWS: usize = 200_000;
 /// Progress/cancel granularity for the streaming passes.
 const CHUNK: u64 = 4096;
-/// Status facets pack their positive categories into a `u64` bitmask, so at most
-/// this many are tracked (extras are dropped — far more than any real report).
-const MAX_STATUS_CATEGORIES: usize = 63;
+/// Store another mask for each group of status categories. Dropping a tag
+/// would silently change the rows selected for export.
+const MASK_BITS: usize = u64::BITS as usize;
 
 // ===========================================================================
 // Public DTOs
@@ -163,7 +163,7 @@ pub struct FacetSelection {
     pub mode: FacetMode,
     /// Selected categorical value keys (text values; boolean / nullability /
     /// semantic / status bucket keys). Unused for number / date facets.
-    #[serde(default)]
+    #[serde(default, alias = "selectedKeys")]
     pub values: Vec<String>,
     /// Continuous range (number / date facets).
     #[serde(default)]
@@ -979,8 +979,8 @@ struct RangeEval {
     schema: Option<ColumnSchema>,
     mode: FacetMode,
     active: bool,
-    min: Option<f64>,
-    max: Option<f64>,
+    min: Option<TypedValue>,
+    max: Option<TypedValue>,
     sel_min: Option<String>,
     sel_max: Option<String>,
     nbins: usize,
@@ -1000,7 +1000,7 @@ impl RangeEval {
         let range = &spec.selection.range;
         let sel_min = blankless(&range.min).map(str::to_string);
         let sel_max = blankless(&range.max).map(str::to_string);
-        let parse = |s: &Option<String>| -> AppResult<Option<f64>> {
+        let parse = |s: &Option<String>| -> AppResult<Option<TypedValue>> {
             match s {
                 Some(v) => Ok(Some(parse_bound(v, schema.as_ref(), date)?)),
                 None => Ok(None),
@@ -1034,17 +1034,22 @@ impl RangeEval {
         }
     }
 
-    fn in_range(&self, v: f64) -> bool {
-        self.min.is_none_or(|lo| v >= lo) && self.max.is_none_or(|hi| v <= hi)
+    fn in_range(&self, v: &TypedValue) -> bool {
+        self.min
+            .as_ref()
+            .is_none_or(|lo| !schema::compare_typed(v, lo).is_lt())
+            && self
+                .max
+                .as_ref()
+                .is_none_or(|hi| !schema::compare_typed(v, hi).is_gt())
     }
 
     fn passes(&self, row: &[String]) -> bool {
         if !self.active {
             return true;
         }
-        let matched = self
-            .value(cell(row, self.col))
-            .is_some_and(|v| self.in_range(v));
+        let matched = range_value(cell(row, self.col), self.schema.as_ref(), self.date)
+            .is_some_and(|v| self.in_range(&v));
         match self.mode {
             FacetMode::Include => matched,
             FacetMode::Exclude => !matched,
@@ -1068,8 +1073,9 @@ impl RangeEval {
             return;
         }
         let n = self.nbins.max(1);
-        let step = (hi - lo) / n as f64;
-        let mut edges: Vec<f64> = (0..=n).map(|i| lo + step * i as f64).collect();
+        let mut edges: Vec<f64> = (0..=n)
+            .map(|i| analyze::interpolate(lo, hi, i as f64 / n as f64))
+            .collect();
         *edges.last_mut().unwrap() = hi; // pin the top edge exactly
         self.counts = vec![0; n];
         self.edges = edges;
@@ -1325,10 +1331,10 @@ impl CatEval {
 // ===========================================================================
 
 struct StatusEval {
-    row_mask: HashMap<usize, u64>,
-    categories: Vec<StatusCategory>,
+    row_masks: Vec<HashMap<usize, u64>>,
+    categories: Vec<(String, String)>,
     none_label: Option<String>,
-    selected: u64,
+    selected: Vec<u64>,
     none_selected: bool,
     active: bool,
     mode: FacetMode,
@@ -1338,33 +1344,29 @@ struct StatusEval {
 
 impl StatusEval {
     fn build(spec: &FacetSpec, input: &StatusInput) -> StatusEval {
-        let categories: Vec<StatusCategory> = input
-            .categories
-            .iter()
-            .take(MAX_STATUS_CATEGORIES)
-            .cloned()
-            .collect();
-        let mut row_mask: HashMap<usize, u64> = HashMap::new();
-        for (i, cat) in categories.iter().enumerate() {
-            let bit = 1u64 << i;
-            for &row in &cat.rows {
-                *row_mask.entry(row).or_insert(0) |= bit;
-            }
-        }
+        let masks = input.categories.len().div_ceil(MASK_BITS);
+        let mut row_masks = vec![HashMap::new(); masks];
+        let mut selected = vec![0u64; masks];
+        let mut categories = Vec::with_capacity(input.categories.len());
         let chosen = spec.selection.value_set();
-        let mut selected = 0u64;
-        for (i, cat) in categories.iter().enumerate() {
-            if chosen.contains(cat.key.as_str()) {
-                selected |= 1 << i;
+        for (i, cat) in input.categories.iter().enumerate() {
+            let bit = 1u64 << (i % MASK_BITS);
+            let group = i / MASK_BITS;
+            for &row in &cat.rows {
+                *row_masks[group].entry(row).or_insert(0) |= bit;
             }
+            if chosen.contains(cat.key.as_str()) {
+                selected[group] |= bit;
+            }
+            categories.push((cat.key.clone(), cat.label.clone()));
         }
         let none_selected = input.none_label.is_some() && chosen.contains(NONE_KEY);
         StatusEval {
-            row_mask,
+            row_masks,
             counts: vec![0; categories.len()],
             categories,
             none_label: input.none_label.clone(),
-            active: selected != 0 || none_selected,
+            active: selected.iter().any(|&mask| mask != 0) || none_selected,
             selected,
             none_selected,
             mode: spec.selection.mode,
@@ -1372,16 +1374,16 @@ impl StatusEval {
         }
     }
 
-    fn mask(&self, abs: usize) -> u64 {
-        self.row_mask.get(&abs).copied().unwrap_or(0)
-    }
-
     fn passes_abs(&self, abs: usize) -> bool {
         if !self.active {
             return true;
         }
-        let mask = self.mask(abs);
-        let matched = (mask & self.selected != 0) || (mask == 0 && self.none_selected);
+        let matched = self
+            .row_masks
+            .iter()
+            .zip(&self.selected)
+            .any(|(rows, chosen)| rows.get(&abs).is_some_and(|mask| mask & chosen != 0))
+            || (self.none_selected && self.row_masks.iter().all(|rows| !rows.contains_key(&abs)));
         match self.mode {
             FacetMode::Include => matched,
             FacetMode::Exclude => !matched,
@@ -1389,15 +1391,19 @@ impl StatusEval {
     }
 
     fn tally(&mut self, abs: usize) {
-        let mask = self.mask(abs);
-        if mask == 0 {
-            self.none_count += 1;
-            return;
-        }
-        for (i, c) in self.counts.iter_mut().enumerate() {
-            if (mask >> i) & 1 == 1 {
-                *c += 1;
+        let mut none = true;
+        for (group, rows) in self.row_masks.iter().enumerate() {
+            if let Some(mut mask) = rows.get(&abs).copied() {
+                none = false;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    self.counts[group * MASK_BITS + bit] += 1;
+                    mask &= mask - 1;
+                }
             }
+        }
+        if none {
+            self.none_count += 1;
         }
     }
 
@@ -1406,11 +1412,11 @@ impl StatusEval {
             .categories
             .iter()
             .enumerate()
-            .map(|(i, c)| FacetBucket {
-                key: c.key.clone(),
-                label: c.label.clone(),
+            .map(|(i, (key, label))| FacetBucket {
+                key: key.clone(),
+                label: label.clone(),
                 count: self.counts[i],
-                selected: (self.selected >> i) & 1 == 1,
+                selected: (self.selected[i / MASK_BITS] >> (i % MASK_BITS)) & 1 == 1,
                 lo: None,
                 hi: None,
             })
@@ -1588,13 +1594,26 @@ fn date_value(s: &str, schema: Option<&ColumnSchema>) -> Option<f64> {
     analyze::parse_date(s).map(|dt| dt.and_utc().timestamp() as f64)
 }
 
-fn parse_bound(s: &str, schema: Option<&ColumnSchema>, date: bool) -> AppResult<f64> {
-    let parsed = if date {
-        date_value(s, schema)
+/// Histogram coordinates are approximate. Selecting rows needs the full
+/// typed value, including exact decimals and subsecond timestamps.
+fn range_value(s: &str, schema: Option<&ColumnSchema>, date: bool) -> Option<TypedValue> {
+    if let Some(sc) = schema {
+        if (date && sc.logical_type.is_temporal()) || (!date && sc.logical_type.is_numeric()) {
+            return match schema::classify(Some(s), sc) {
+                CellState::Valid(v) => Some(v),
+                _ => None,
+            };
+        }
+    }
+    if date {
+        analyze::parse_date(s).map(TypedValue::DateTime)
     } else {
-        numeric_value(s, schema)
-    };
-    parsed.ok_or_else(|| {
+        analyze::as_number(s).map(TypedValue::Float)
+    }
+}
+
+fn parse_bound(s: &str, schema: Option<&ColumnSchema>, date: bool) -> AppResult<TypedValue> {
+    range_value(s, schema, date).ok_or_else(|| {
         AppError::invalid(format!(
             "'{s}' is not a valid {} bound",
             if date { "date" } else { "numeric" }
@@ -1838,6 +1857,66 @@ mod tests {
         let mut exc = inc.clone();
         exc.facets[0].selection.mode = FacetMode::Exclude;
         assert_eq!(matching_rows(&d, &exc, &inputs).unwrap(), vec![2, 3]);
+    }
+
+    #[test]
+    fn histogram_counts_finite_extremes_without_invalid_edges() {
+        let d = doc("v\n-1e308\n0\n1e308\n");
+        let mut number = spec("v", FacetKind::Number, "c0");
+        number.bins = Some(2);
+        let cfg = FacetConfig {
+            facets: vec![number],
+        };
+        let result = compute(&d, &cfg, &FacetInputs::default(), None).unwrap();
+        let bins = &find(&result, "v").buckets;
+        assert_eq!(bins[0].lo, Some(-1e308));
+        assert_eq!(bins[0].hi, Some(0.0));
+        assert_eq!(bins[1].hi, Some(1e308));
+        assert_eq!((bins[0].count, bins[1].count), (1, 2));
+    }
+
+    #[test]
+    fn ranges_preserve_exact_values_when_selecting_rows_for_export() {
+        for (kind, logical, lower, upper) in [
+            (
+                FacetKind::Number,
+                LogicalType::Integer,
+                "9007199254740992",
+                "9007199254740993",
+            ),
+            (
+                FacetKind::Number,
+                LogicalType::Decimal,
+                "0.199999999999999999",
+                "0.2",
+            ),
+            (
+                FacetKind::Date,
+                LogicalType::Datetime,
+                "2024-01-31T10:10:10.123456788Z",
+                "2024-01-31T10:10:10.123456789Z",
+            ),
+        ] {
+            let mut d = doc(&format!("value\n{lower}\n{upper}\ninvalid\n"));
+            let mut facet = spec("value", kind, "c0");
+            facet.selection.range.min = Some(upper.into());
+            let mut cfg = FacetConfig {
+                facets: vec![facet],
+            };
+            let inputs = FacetInputs::default();
+            if kind == FacetKind::Date {
+                assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [1]);
+            }
+            d.set_column_schema(ColumnSchema::new("c0", "value", logical));
+            let conv = to_filter_group(&d, &cfg);
+            assert_eq!(crate::filter::matching_rows(&d, &conv.filter).unwrap(), [1]);
+            assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [1]);
+            cfg.facets[0].selection.mode = FacetMode::Exclude;
+            assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [0, 2]);
+            cfg.facets[0].selection.range.min = None;
+            cfg.facets[0].selection.range.max = Some(lower.into());
+            assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [1, 2]);
+        }
     }
 
     #[test]
@@ -2296,6 +2375,38 @@ mod tests {
             collapsed: false,
             width: None,
         }
+    }
+
+    #[test]
+    fn annotation_filter_never_ignores_a_tag_beyond_the_first_mask() {
+        let d = doc("name\nAda\nBob\nCy\n");
+        let categories = (0..=130)
+            .map(|i| StatusCategory {
+                key: format!("tag:{i}"),
+                label: format!("Tag {i}"),
+                rows: if i == 130 { vec![1] } else { vec![0] },
+            })
+            .collect();
+        let inputs = FacetInputs {
+            annotation: Some(StatusInput {
+                categories,
+                none_label: Some("No annotation".into()),
+            }),
+            ..Default::default()
+        };
+        let mut cfg = FacetConfig {
+            facets: vec![ann_facet("ann")],
+        };
+        cfg.facets[0].selection = include(&["tag:130"]);
+        assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [1]);
+        let result = compute(&d, &cfg, &inputs, None).unwrap();
+        let f = find(&result, "ann");
+        assert_eq!(count(f, "tag:130"), 1);
+        assert_eq!(count(f, NONE_KEY), 1);
+        cfg.facets[0].selection.mode = FacetMode::Exclude;
+        assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [0, 2]);
+        cfg.facets[0].selection = include(&[NONE_KEY]);
+        assert_eq!(matching_rows(&d, &cfg, &inputs).unwrap(), [2]);
     }
 
     #[test]

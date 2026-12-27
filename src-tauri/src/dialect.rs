@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding;
 use crate::error::{AppError, AppResult};
-use crate::parse::{ImportInfo, ParsedFile};
+use crate::parse::{import_info, pad_records, source_line, ImportInfo, ParsedFile};
 
 /// Records shown in a dialect preview.
 const PREVIEW_RECORDS: usize = 50;
@@ -104,6 +104,7 @@ pub fn validate(dialect: &CsvDialectOptions) -> AppResult<()> {
 /// The outcome of a dialect parse: the grid plus everything the preview
 /// needs to explain itself.
 pub struct DialectParsed {
+    import: ImportInfo,
     /// Post-skip, post-comment data records (headers already extracted).
     pub records: Vec<Vec<String>>,
     pub n_cols: usize,
@@ -134,7 +135,7 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
         ),
         None => encoding::detect(bytes),
     };
-    let (text, _) = encoding::decode(bytes, enc);
+    let (text, had_decode_errors) = encoding::decode(bytes, enc);
     let uses_crlf = text.contains("\r\n");
 
     let mut builder = csv::ReaderBuilder::new();
@@ -155,10 +156,11 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
         Some(e) => Some(single_byte("escape", e)?),
         None => None,
     });
-    builder.comment(match &dialect.comment_prefix {
+    let comment = match &dialect.comment_prefix {
         Some(c) => Some(single_byte("comment", c)?),
         None => None,
-    });
+    };
+    builder.comment(comment);
 
     // Track ORIGINAL record numbers: the csv reader reports byte positions
     // per record; we count records ourselves including comment lines by
@@ -168,7 +170,7 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
     let mut numbers: Vec<usize> = Vec::new();
     let mut record = csv::StringRecord::new();
     loop {
-        let position_line = reader.position().line();
+        let position_line = source_line(&text, reader.position(), comment);
         match reader.read_record(&mut record) {
             Ok(true) => {
                 records.push(record.iter().map(|s| s.to_string()).collect());
@@ -195,9 +197,10 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
     // Header extraction (post-skip indexing).
     let mut headers: Option<Vec<String>> = None;
     let mut duplicate_headers: Vec<String> = Vec::new();
+    let mut shapes = Vec::new();
     if let Some(index) = dialect.header_row_index {
         let count = dialect.header_row_count;
-        if index + count > records.len() {
+        if count > records.len().saturating_sub(index) {
             return Err(AppError::invalid(
                 "the header rows fall outside the remaining records",
             ));
@@ -225,6 +228,7 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
                 duplicate_headers.push(h.clone());
             }
         }
+        shapes.push((numbers[index] as u64, width));
         headers = Some(combined);
         // Remove the header records (and everything before them counts as
         // additional preamble).
@@ -240,9 +244,10 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
         .max()
         .unwrap_or(0)
         .max(1);
-    for row in &mut records {
-        row.resize(n_cols, String::new());
+    for (row, &line) in records.iter().zip(&numbers) {
+        shapes.push((line as u64, row.len()));
     }
+    pad_records(&mut records, n_cols)?;
     if let Some(h) = &mut headers {
         h.resize(n_cols, String::new());
     }
@@ -264,6 +269,7 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
     };
 
     Ok(DialectParsed {
+        import: import_info(had_decode_errors, &shapes),
         records,
         n_cols,
         headers,
@@ -281,6 +287,7 @@ pub fn parse_with_dialect(bytes: &[u8], dialect: &CsvDialectOptions) -> AppResul
 /// Returns the file plus whether a header row is present.
 pub fn into_parsed_file(parsed: DialectParsed, dialect: &CsvDialectOptions) -> (ParsedFile, bool) {
     let DialectParsed {
+        import,
         mut records,
         n_cols,
         headers,
@@ -305,7 +312,7 @@ pub fn into_parsed_file(parsed: DialectParsed, dialect: &CsvDialectOptions) -> (
         encoding: encoding::from_name(&encoding_name),
         had_bom,
         uses_crlf,
-        import: ImportInfo::default(),
+        import,
     };
     (file, has_headers)
 }
@@ -399,6 +406,34 @@ mod tests {
         let parsed = parse_with_dialect(bytes, &d).unwrap();
         assert_eq!(parsed.records.len(), 1);
         assert_eq!(parsed.records[0][1], "#not a comment");
+    }
+
+    #[test]
+    fn preview_line_numbers_skip_comments_and_crlf() {
+        let mut d = dialect();
+        d.comment_prefix = Some("#".into());
+        let bytes = b"id,note\r\n# comment\r\n\r\n1,\"#hello\r\nthere\"\r\n2,ok\r\n";
+        let parsed = parse_with_dialect(bytes, &d).unwrap();
+        assert_eq!(parsed.original_numbers, vec![4, 6]);
+    }
+
+    #[test]
+    fn invalid_header_span_cannot_overflow() {
+        let mut d = dialect();
+        d.header_row_index = Some(usize::MAX);
+        assert!(parse_with_dialect(b"h\n1\n", &d).is_err());
+    }
+
+    #[test]
+    fn applying_a_dialect_preserves_import_diagnostics() {
+        let mut d = dialect();
+        d.encoding = Some("UTF-8".into());
+        let parsed = parse_with_dialect(b"id,name\n1,\xFF\n2\n", &d).unwrap();
+        let (file, _) = into_parsed_file(parsed, &d);
+        assert!(file.import.had_decode_errors);
+        assert_eq!(file.import.ragged_total, 1);
+        assert_eq!(file.import.ragged_samples[0].line, 3);
+        assert_eq!(file.import.ragged_samples[0].record, 2);
     }
 
     #[test]

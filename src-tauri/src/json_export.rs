@@ -43,6 +43,9 @@ use crate::schema::{self, CellState, ColumnSchema, LogicalType, TypedValue};
 
 /// Progress/cancellation cadence (rows between [`JobCtx::advance`] calls).
 const ADVANCE_EVERY: u64 = 512;
+// Match the frontend. Leave space for the outer array under serde_json's
+// recursion limit, and bound both prefix hashing and recursive insertion.
+const MAX_PATH_DEPTH: usize = 126;
 
 // ----- planning (everything that can fail before a byte is written) ---------------
 
@@ -125,6 +128,12 @@ fn dotted(path: &[String]) -> String {
 fn check_output_paths(names: &[String], paths: &[Vec<String>]) -> AppResult<()> {
     let mut seen: HashMap<&[String], &str> = HashMap::new();
     for (name, path) in names.iter().zip(paths) {
+        if path.len() > MAX_PATH_DEPTH {
+            return Err(AppError::invalid(format!(
+                "nested JSON paths can have at most {MAX_PATH_DEPTH} levels; \
+                 shorten the header or turn off rebuilding nested objects"
+            )));
+        }
         if let Some(first) = seen.insert(path.as_slice(), name) {
             return Err(AppError::invalid(format!(
                 "duplicate JSON output path {:?}: columns {first:?} and {name:?} both write it — \
@@ -713,6 +722,17 @@ mod tests {
             serde_json::from_str::<Value>(&text).unwrap(),
             json!([{"a.b": "1", "a": {"b": "2"}}])
         );
+    }
+
+    #[test]
+    fn deeply_nested_rebuild_is_rejected_before_writing() {
+        let mut opts = options(JsonExportFormat::Objects);
+        opts.rebuild_nested = true;
+        let header = format!("{}value", "x.".repeat(126));
+        let d = doc_from(&format!("{header}\n1"), true);
+        assert!(plan(&d, &opts, &ExportScope::All).is_err());
+        opts.rebuild_nested = false;
+        assert!(plan(&d, &opts, &ExportScope::All).is_ok());
     }
 
     #[test]

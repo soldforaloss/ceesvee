@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { buildSplit, scopeChoices, scopeKey } from "../lib/export";
+import { buildSplit, scopeChoices } from "../lib/export";
 import { DELIMITER_OPTIONS, ENCODING_OPTIONS } from "../lib/labels";
 import * as api from "../lib/tauri";
 import { layoutIsTrivial, projectColumns } from "../lib/viewProjection";
@@ -18,6 +18,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const filtered = useStore((s) => s.tabs.find((t) => t.id === s.activeId)?.filtered ?? false);
   const selectedRows = useStore((s) => s.selectedRows);
   const selectedCols = useStore((s) => s.selectedCols);
+  const piiReport = useStore((s) => s.pii.report);
   const lastExportOptions = useStore((s) => s.lastExportOptions);
   // F12: range scopes need PHYSICAL columns; null when the display selection
   // spans reordered columns (the range option is simply not offered then).
@@ -50,29 +51,42 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       },
   );
 
-  const choices = useMemo(
+  const available = useMemo(
     () => scopeChoices(filtered, selectionRect, selectedRows, selectedCols, viewSorted),
     [filtered, selectionRect, selectedRows, selectedCols, viewSorted],
   );
-  const [scopeIdx, setScopeIdx] = useState(() => {
-    // A flow that prepared a specific scope (F28's "Export non-PII
-    // columns") preselects it — the all-columns default would defeat it.
-    const preferred = useStore.getState().exportPreferredScope;
-    if (preferred) {
-      useStore.getState().setExportPreferredScope(null);
-      const at = choices.findIndex((c) => c.scope.type === preferred);
-      if (at >= 0) return at;
-    }
-    return 0;
+  // Keep the prepared scope through StrictMode's render checks. Losing a
+  // selection must never implicitly widen a non-PII or duplicates export.
+  const [prepared] = useState(() => {
+    const type = useStore.getState().exportPreferredScope;
+    return type
+      ? { type, id: meta?.id, revision: meta?.revision, columns: selectedCols, piiReport }
+      : null;
   });
-  const rowScope = (choices[scopeIdx] ?? choices[0]).scope;
+  const [scopeType, setScopeType] = useState<ExportScope["type"]>(prepared?.type ?? "all");
+  useEffect(() => {
+    const state = useStore.getState();
+    if (state.exportPreferredScope) state.setExportPreferredScope(null);
+  }, []);
+  const preparedStale =
+    prepared &&
+    (prepared.id !== meta?.id ||
+      prepared.revision !== meta?.revision ||
+      (prepared.type === "selectedColumns" &&
+        (prepared.piiReport !== piiReport ||
+          prepared.columns.length !== selectedCols.length ||
+          prepared.columns.some((col, i) => col !== selectedCols[i]))));
+  const choices = preparedStale
+    ? available.filter((choice) => choice.scope.type !== prepared.type)
+    : available;
+  const rowScope = choices.find((choice) => choice.scope.type === scopeType)?.scope;
   // "Visible columns in view order" composes with the whole-document row
   // scopes; explicit selections already carry their own columns.
   const viewColumnsApply =
     columnMode === "view" &&
     viewAffectsColumns &&
-    (rowScope.type === "all" || rowScope.type === "visibleRows");
-  const scope: ExportScope =
+    (rowScope?.type === "all" || rowScope?.type === "visibleRows");
+  const scope: ExportScope | undefined =
     viewColumnsApply && viewProjection
       ? { type: "selectedColumns", columns: viewProjection.physical }
       : rowScope;
@@ -80,16 +94,23 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const [splitKind, setSplitKind] = useState<SplitOptions["type"]>("none");
   const [rowsPerFile, setRowsPerFile] = useState(100_000);
   const [maxMegabytes, setMaxMegabytes] = useState(50);
-  const [groupColumn, setGroupColumn] = useState(0);
+  const [groupSelection, setGroupSelection] = useState(0);
+  // Group values become filenames, so a non-PII export must restrict those too.
+  const safeGroups =
+    prepared?.type === "selectedColumns" && scopeType === "selectedColumns"
+      ? prepared.columns
+      : null;
+  const groupColumn =
+    safeGroups && !safeGroups.includes(groupSelection) ? (safeGroups[0] ?? -1) : groupSelection;
   const [writeManifest, setWriteManifest] = useState(false);
 
   const [counts, setCounts] = useState<ScopeCounts | null>(null);
 
   // Show the expected shape for the chosen scope before anything is written.
   useEffect(() => {
-    if (!meta) return;
-    let stale = false;
     setCounts(null);
+    if (!meta || !scope) return;
+    let stale = false;
     api
       .exportScopeCounts(meta.id, scope)
       .then((c) => {
@@ -100,7 +121,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       stale = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meta?.id, meta?.revision, scopeKey(scope), scopeIdx, columnMode]);
+  }, [meta?.id, meta?.revision, scope?.type, scopeType, columnMode, selectedRows, selectedCols]);
 
   if (!meta) return null;
   const patch = (p: Partial<ExportOptions>) => setOpts((o) => ({ ...o, ...p }));
@@ -109,7 +130,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const splitError = "error" in split ? split.error : null;
 
   const doExport = () => {
-    if ("error" in split) return;
+    if (!scope || "error" in split) return;
     void exportScoped(opts, scope, split, writeManifest);
     onClose();
   };
@@ -129,7 +150,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
           </button>
           <button
             onClick={doExport}
-            disabled={splitError !== null}
+            disabled={!scope || splitError !== null}
             className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
           >
             Choose file & export
@@ -140,19 +161,32 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       <div className="space-y-3 text-sm">
         <Row label="Rows to export">
           <select
-            value={scopeIdx}
-            onChange={(e) => setScopeIdx(Number(e.target.value))}
+            value={scopeType}
+            onChange={(e) => {
+              setScopeType(e.target.value as ExportScope["type"]);
+              if (e.target.value !== "visibleRows") setColumnMode("file");
+            }}
             className={selectCls}
           >
-            {choices.map((c, i) => (
-              <option key={c.label} value={i} className="dark:bg-zinc-800">
+            {!scope && (
+              <option value={scopeType} disabled>
+                Selection unavailable
+              </option>
+            )}
+            {choices.map((c) => (
+              <option
+                key={c.label}
+                value={c.scope.type}
+                disabled={viewColumnsApply && (filtered || viewSorted) && c.scope.type === "all"}
+                className="dark:bg-zinc-800"
+              >
                 {c.label}
               </option>
             ))}
           </select>
         </Row>
 
-        {viewAffectsColumns && (
+        {viewAffectsColumns && (rowScope?.type === "all" || rowScope?.type === "visibleRows") && (
           <Row label="Columns">
             <div className="space-y-1">
               <label className="flex items-center gap-2">
@@ -168,7 +202,10 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                 <input
                   type="radio"
                   checked={columnMode === "view"}
-                  onChange={() => setColumnMode("view")}
+                  onChange={() => {
+                    setColumnMode("view");
+                    if (filtered || viewSorted) setScopeType("visibleRows");
+                  }}
                   className="accent-violet-600"
                 />
                 <span>
@@ -188,9 +225,11 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
         )}
 
         <p className="rounded bg-zinc-50 px-2 py-1.5 text-xs tabular-nums text-zinc-600 dark:bg-zinc-900 dark:text-zinc-300">
-          {counts
-            ? `Will write ${counts.rows.toLocaleString()} data row${counts.rows === 1 ? "" : "s"} × ${counts.cols} column${counts.cols === 1 ? "" : "s"}`
-            : "Counting…"}
+          {!scope
+            ? "The selected scope is no longer available. Choose a scope to export."
+            : counts
+              ? `Will write ${counts.rows.toLocaleString()} data row${counts.rows === 1 ? "" : "s"} × ${counts.cols} column${counts.cols === 1 ? "" : "s"}`
+              : "Counting…"}
         </p>
 
         <Row label="Split output">
@@ -240,12 +279,12 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
           <Row label="Group column">
             <select
               value={groupColumn}
-              onChange={(e) => setGroupColumn(Number(e.target.value))}
+              onChange={(e) => setGroupSelection(Number(e.target.value))}
               className={selectCls}
             >
-              {meta.headers.map((h, i) => (
+              {(safeGroups ?? meta.headers.map((_, i) => i)).map((i) => (
                 <option key={i} value={i} className="dark:bg-zinc-800">
-                  {h.trim() || `Column ${i + 1}`}
+                  {meta.headers[i]?.trim() || `Column ${i + 1}`}
                 </option>
               ))}
             </select>

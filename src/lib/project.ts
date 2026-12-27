@@ -47,9 +47,8 @@ export interface ProjectSnapshot {
 }
 
 /**
- * Whether the host filesystem compares paths case-INSENSITIVELY. Windows and
- * the default macOS volume do; Linux — which the app also ships for — does not,
- * where `/data/A.csv` and `/data/a.csv` are genuinely different files. Detected
+ * Whether the host filesystem compares paths case-sensitively. On Linux,
+ * `/data/A.csv` and `/data/a.csv` are genuinely different files. Detected
  * once from the webview's platform (see `detectCaseSensitivePaths`), overridable
  * via `setCaseSensitivePaths` for an explicit startup probe or from tests.
  */
@@ -73,14 +72,15 @@ export function setCaseSensitivePaths(sensitive: boolean): void {
 }
 
 /**
- * Normalize a filesystem path for identity comparison: `\` and `/` are treated
- * alike and trailing separators dropped. Case is folded ONLY on case-insensitive
+ * Normalize separators and drop trailing ones. On Linux, a backslash is a
+ * literal filename character. Case is folded ONLY on case-insensitive
  * filesystems — lowercasing everywhere would collapse distinct files on Linux
  * (`A.csv` vs `a.csv`), corrupting source ids, tab order and per-file view state.
  * Used to match open documents against saved sources.
  */
 export function pathKey(path: string): string {
-  const normalized = path.replace(/[\\/]+/g, "/").replace(/\/+$/, "");
+  const separators = caseSensitivePaths ? /\/+/g : /[\\/]+/g;
+  const normalized = path.replace(separators, "/").replace(/\/+$/, "");
   return caseSensitivePaths ? normalized : normalized.toLowerCase();
 }
 

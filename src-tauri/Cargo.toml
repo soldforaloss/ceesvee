@@ -1,14 +1,13 @@
 [package]
 name = "ceesvee"
-version = "0.5.0"
+version = "0.6.0"
 description = "CEESVEE — a fast, open-source CSV / delimited-file viewer and editor"
 authors = ["CEESVEE contributors"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/soldforaloss/ceesvee"
-# 1.89 for std file locking (File::try_lock), used by the F10 index-cache
-# stale-directory sweep instead of an extra locking dependency.
-rust-version = "1.89"
+# Minimum supported by Tauri 2.12 and its updater.
+rust-version = "1.90"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -23,12 +22,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2.12", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-clipboard-manager = "2"
-tauri-plugin-updater = "2"
+tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,22 +50,22 @@ hmac = "0.12"
 getrandom = "0.2"
 # Compressed CSV support (F17): streaming gzip + ZIP archives.
 flate2 = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
 # Parquet & Arrow interop (F32): typed columnar open/export.
 arrow = { version = "59", default-features = false, features = ["ipc"] }
 parquet = { version = "59", default-features = false, features = ["arrow", "snap", "zstd"] }
-# Excel .xlsx interoperability (F34): calamine reads workbooks (the `dates`
+# Excel .xlsx interoperability (F34): calamine reads workbooks (the `chrono`
 # feature pulls in chrono so date cells honour the workbook epoch), and
 # rust_xlsxwriter produces them (typed values via its native ExcelDateTime, so
 # no extra chrono feature is needed on the writer).
-calamine = { version = "0.36", features = ["dates"] }
-rust_xlsxwriter = "0.96"
+calamine = { version = "0.39", features = ["chrono"] }
+rust_xlsxwriter = "0.107"
 # Local database browser (F35) + SafeQueryEngine (F36): SQLite ONLY this
 # cycle — DuckDB is out of scope (the bundled libduckdb C++ build does not
 # fit the 6 GB dev machine). `vtab` exposes open documents as read-only
 # virtual tables; `hooks` provides the authorizer + progress handler the
 # SafeQueryEngine is built on.
-rusqlite = { version = "0.40", features = ["bundled", "vtab", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "vtab", "hooks"] }
 
 # Single-instance is desktop-only: it forwards a second "Open with" launch
 # (and its file argument) to the already-running window instead of spawning a

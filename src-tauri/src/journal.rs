@@ -13,6 +13,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,15 @@ pub struct JournalHeader {
     pub delimiter: String,
     pub encoding: String,
     pub has_header_row: bool,
+    /// Older journals and ordinary CSV opens use the basic settings above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<crate::dialect::CsvDialectOptions>,
+    /// Saving preserves logical column identities that CSV cannot encode.
+    /// Omit ordinary positional IDs and counters, also the pre-existing defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_column_id: Option<u64>,
     /// Revision at the journal's base state (diagnostic only).
     pub base_revision: u64,
 }
@@ -54,23 +64,83 @@ pub enum JournalRecord {
 pub struct JournalWriter {
     path: PathBuf,
     file: std::fs::File,
+    paused: bool,
+}
+
+// Reopening the recovery dialog also runs the startup sweep. In this
+// single-instance app a live journal must never be offered or swept, even
+// when it still contains only the header. Registry paths are canonical.
+static ACTIVE_JOURNALS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(crate) fn is_active(path: &Path) -> bool {
+    let Ok(active) = ACTIVE_JOURNALS.lock() else {
+        return true; // Never risk deleting a journal if the registry failed.
+    };
+    !active.is_empty() && path.canonicalize().is_ok_and(|p| active.contains(&p))
+}
+
+impl Drop for JournalWriter {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE_JOURNALS.lock() {
+            active.retain(|p| p != &self.path);
+        }
+    }
 }
 
 impl JournalWriter {
-    /// Create a fresh journal (truncating any previous file at this path).
-    pub fn create(path: PathBuf, header: &JournalHeader) -> AppResult<JournalWriter> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = std::fs::File::create(&path)?;
+    fn stage(path: &Path, header: &JournalHeader) -> AppResult<tempfile::NamedTempFile> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| AppError::invalid("missing journal directory"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::Builder::new()
+            .suffix(".journal")
+            .tempfile_in(parent)?;
         let line = serde_json::to_string(header)
             .map_err(|e| AppError::Other(format!("journal header: {e}")))?;
         writeln!(file, "{line}")?;
-        file.sync_data()?;
-        Ok(JournalWriter { path, file })
+        file.as_file().sync_data()?;
+        Ok(file)
+    }
+
+    /// A document ID and second-resolution timestamp can recur after a
+    /// crash. In that case keep the unique name rather than erasing edits.
+    pub fn create(path: PathBuf, header: &JournalHeader) -> AppResult<JournalWriter> {
+        // Publish and register together, including the unique fallback name.
+        let mut active = ACTIVE_JOURNALS
+            .lock()
+            .map_err(|_| AppError::Other("recovery registry lock error".into()))?;
+        let staged = Self::stage(&path, header)?;
+        let (file, path) = match staged.persist_noclobber(&path) {
+            Ok(file) => (file, path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                e.file.keep().map_err(|e| e.error)?
+            }
+            Err(e) => return Err(e.error.into()),
+        };
+        let path = path.canonicalize()?;
+        active.push(path.clone());
+        Ok(JournalWriter {
+            path,
+            file,
+            paused: false,
+        })
+    }
+
+    /// Keep the prior recovery data available until normal save or close
+    /// cleanup, but never log an edit made after the user opted out.
+    pub(crate) fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn append(&mut self, record: &JournalRecord) {
+        if self.paused {
+            return;
+        }
         // Best-effort: a failing journal write must never block editing.
         if let Ok(line) = serde_json::to_string(record) {
             let _ = writeln!(self.file, "{line}");
@@ -81,23 +151,29 @@ impl JournalWriter {
     /// Reset to a fresh header after a successful save — the journal's
     /// compaction step. Atomic: written beside, then renamed over.
     pub fn reset(&mut self, header: &JournalHeader) -> AppResult<()> {
-        let tmp = self.path.with_extension("journal-tmp");
-        {
-            let mut file = std::fs::File::create(&tmp)?;
-            let line = serde_json::to_string(header)
-                .map_err(|e| AppError::Other(format!("journal header: {e}")))?;
-            writeln!(file, "{line}")?;
-            file.sync_data()?;
+        // The staged file also ends in .journal until the rename.
+        let _active = ACTIVE_JOURNALS
+            .lock()
+            .map_err(|_| AppError::Other("recovery registry lock error".into()))?;
+        // std's rename can replace the still-open journal on Windows,
+        // where tempfile's MoveFileEx replacement would fail with access denied.
+        let (file, tmp) = Self::stage(&self.path, header)?
+            .keep()
+            .map_err(|e| e.error)?;
+        if let Err(error) = std::fs::rename(&tmp, &self.path) {
+            drop(file);
+            let _ = std::fs::remove_file(tmp);
+            return Err(error.into());
         }
-        std::fs::rename(&tmp, &self.path)?;
-        self.file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+        self.file = file;
         Ok(())
     }
 
     /// Delete the journal (clean close or successful recovery hand-off).
     pub fn delete(self) {
-        drop(self.file);
-        let _ = std::fs::remove_file(&self.path);
+        let path = self.path.clone();
+        drop(self);
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -123,7 +199,7 @@ pub struct RecoverableSession {
 /// Parse a journal: header + records, tolerating corrupt trailing data
 /// (parsing stops at the first bad line; everything before it survives).
 pub fn read_journal(path: &Path) -> AppResult<(JournalHeader, Vec<JournalRecord>)> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::util::regular_file(path)?;
     let mut lines = std::io::BufReader::new(file).lines();
     let header_line = lines
         .next()
@@ -155,7 +231,10 @@ pub fn scan_recoverable(dir: &Path) -> Vec<RecoverableSession> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("journal") {
+        if path.extension().and_then(|e| e.to_str()) != Some("journal")
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || is_active(&path)
+        {
             continue;
         }
         let modified = entry
@@ -226,12 +305,18 @@ pub fn sweep_expired(dir: &Path, retention_days: u32) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let cutoff = std::time::SystemTime::now()
-        - std::time::Duration::from_secs(u64::from(retention_days) * 24 * 3600);
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
+        u64::from(retention_days) * 24 * 3600,
+    )) else {
+        return 0;
+    };
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("journal") {
+        if path.extension().and_then(|e| e.to_str()) != Some("journal")
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || is_active(&path)
+        {
             continue;
         }
         let old = entry
@@ -277,6 +362,9 @@ mod tests {
             delimiter: ",".into(),
             encoding: "UTF-8".into(),
             has_header_row: true,
+            dialect: None,
+            column_ids: None,
+            next_column_id: None,
             base_revision: 0,
         }
     }
@@ -306,6 +394,23 @@ mod tests {
         assert_eq!(h.path, "x.csv");
         assert_eq!(records.len(), 3, "the complete prefix survives");
         assert!(matches!(records[1], JournalRecord::Undo));
+    }
+
+    #[test]
+    fn a_fast_restart_never_clobbers_an_old_recovery_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1-123456.journal");
+        let mut old = JournalWriter::create(path.clone(), &header("old.csv")).unwrap();
+        old.append(&JournalRecord::Undo);
+        drop(old);
+        let fresh = JournalWriter::create(path.clone(), &header("new.csv")).unwrap();
+        assert_ne!(fresh.path, path.canonicalize().unwrap());
+        assert!(is_active(&fresh.path));
+        assert!(!is_active(&path));
+        fresh.delete();
+        let (saved, records) = read_journal(&path).unwrap();
+        assert_eq!(saved.path, "old.csv");
+        assert_eq!(records.len(), 1);
     }
 
     #[test]
@@ -357,6 +462,39 @@ mod tests {
             future.exists(),
             "incompatible journals stay for manual recovery"
         );
+    }
+
+    #[test]
+    fn large_retention_periods_never_delete_recent_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.journal");
+        std::fs::write(&path, b"recent").unwrap();
+        assert_eq!(sweep_expired(dir.path(), u32::MAX), 0);
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn scans_and_retention_skip_live_journals_even_after_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.journal");
+        let mut writer = JournalWriter::create(path.clone(), &header("x.csv")).unwrap();
+        assert!(is_active(&path.canonicalize().unwrap()));
+        assert!(scan_recoverable(dir.path()).is_empty());
+        assert!(path.exists(), "the empty journal still has a writer");
+        writer.append(&JournalRecord::Undo);
+        assert!(scan_recoverable(dir.path()).is_empty());
+        writer.reset(&header("x.csv")).unwrap();
+        writer.append(&JournalRecord::Op {
+            op: serde_json::json!({}),
+        });
+        writer.file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(sweep_expired(dir.path(), 1), 0);
+        assert!(scan_recoverable(dir.path()).is_empty());
+        drop(writer);
+        assert!(!is_active(&path));
+        let sessions = scan_recoverable(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].operation_count, 1);
     }
 
     #[test]

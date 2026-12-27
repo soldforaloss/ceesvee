@@ -4,6 +4,53 @@ All notable changes to CEESVEE are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-12-27
+
+### Fixed
+
+- Fixed the blank window on startup reported in [#51](https://github.com/soldforaloss/ceesvee/issues/51)
+  and [#52](https://github.com/soldforaloss/ceesvee/issues/52).
+- Fixed clipboard operations on Linux, relative paths when launching the
+  AppImage, and opening multiple files from a desktop file manager.
+- Save and quit now account for pending cell edits and record drafts in
+  background tabs. The updater waits for unsaved work.
+- Paste, fill, cut, and replace respect filtered rows and displayed columns.
+  A failed copy leaves the source intact. Undo restores a whole batch.
+- Improved recovery, detection of files changed on disk, and handling of
+  malformed input and interrupted exports. Saving through a symlink now
+  requires choosing a regular output file.
+
+### Added
+
+- Select several files with `Ctrl+O`, reopen the last closed file with
+  `Ctrl+Shift+T`, and save all changed data tabs with `Ctrl+Alt+S`.
+  On macOS use Command for Ctrl and Option for Alt.
+- Clear recent files and the session's closed-file history from the Open menu.
+- Click a selection statistic to copy its unrounded value. Find in selection
+  keeps the range highlighted and skips hidden columns.
+
+### Performance
+
+- Faster CSV opening, indexed reads, numeric and date sorting, and text search.
+  The grid prioritizes visible rows and loads tools on demand.
+- On a 200,000-row CSV, median Linux launch time to the first usable cell fell
+  from 4.06 s to 2.57 s in local tests. See the [measurements](docs/performance.md)
+  for the test setup, more benchmarks, and platform coverage.
+
+### Maintenance
+
+- Updated frontend and Rust dependencies and added a native Linux window,
+  clipboard, save, and undo check to CI. See the [desktop audit](docs/audit.md)
+  for test coverage and remaining dependency warnings.
+
+### Known issue
+
+- On Linux, a local D-Bus peer can interrupt communication with a running
+  instance. This may prevent new files from opening in that window. The
+  [upstream fix](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0724.md)
+  requires `zbus` 6.9 or later. Tauri's single-instance and opener plugins
+  still require the 5.x series.
+
 ## [0.5.0]
 
 ### Added
@@ -744,7 +791,10 @@ PLAN` tree, and Run with rows-produced progress, a working cancel, and
 - In-app auto-updates (cryptographically signed) that check GitHub Releases on
   launch and prompt to download and install a newer version.
 
-[Unreleased]: https://github.com/soldforaloss/ceesvee/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/soldforaloss/ceesvee/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/soldforaloss/ceesvee/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/soldforaloss/ceesvee/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/soldforaloss/ceesvee/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/soldforaloss/ceesvee/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/soldforaloss/ceesvee/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/soldforaloss/ceesvee/compare/v0.2.0...v0.2.1

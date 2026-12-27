@@ -1,6 +1,6 @@
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { readDir } from "@tauri-apps/plugin-fs";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { DELIMITED_EXTENSIONS, delimitedFilesInDir } from "../lib/append";
 import * as api from "../lib/tauri";
@@ -32,15 +32,20 @@ export function AppendDialog({ onClose }: { onClose: () => void }) {
   const [allowDuplicateHeaders, setAllowDuplicateHeaders] = useState(false);
   const [continueOnError, setContinueOnError] = useState(false);
   const [preview, setPreview] = useState<AppendPreview | null>(null);
+  const previewRequest = useRef(0);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const running = derive?.kind === "append";
+  const running = starting || derive != null;
+  const versions = new Map(tabs.map((t) => [t.id, t.revision]));
+  const selected = docIds.filter((id) => versions.has(id));
+  const revisions = selected.map((id) => `${id}:${versions.get(id)}`).join(",");
 
   const inputs = (): AppendInput[] => [
-    ...docIds.map((docId) => ({ type: "openDoc" as const, docId })),
+    ...selected.map((docId) => ({ type: "openDoc" as const, docId })),
     ...files.map((path) => ({ type: "file" as const, path })),
   ];
-  const inputCount = docIds.length + files.length;
+  const inputCount = selected.length + files.length;
 
   const buildAlign = (): AlignMode => ({ type: align });
   const buildOptions = () => ({
@@ -52,7 +57,14 @@ export function AppendDialog({ onClose }: { onClose: () => void }) {
     continueOnError,
   });
 
-  const invalidate = () => setPreview(null);
+  const invalidate = () => {
+    previewRequest.current += 1;
+    setPreview(null);
+  };
+
+  useEffect(() => {
+    invalidate();
+  }, [revisions]);
 
   const addFiles = async () => {
     const chosen = await openFileDialog({
@@ -87,22 +99,27 @@ export function AppendDialog({ onClose }: { onClose: () => void }) {
   };
 
   const runPreview = async () => {
+    invalidate();
+    const request = previewRequest.current;
     setError(null);
     try {
-      setPreview(await api.previewAppend(inputs(), buildOptions()));
+      const next = await api.previewAppend(inputs(), buildOptions());
+      if (request === previewRequest.current) setPreview(next);
     } catch (e) {
-      setError(String(e));
-      setPreview(null);
+      if (request === previewRequest.current) setError(String(e));
     }
   };
 
   const run = async () => {
+    setStarting(true);
     setError(null);
     try {
       const started = await api.startAppend(inputs(), buildOptions());
       trackDerive(started.jobId, started.docId, "append");
     } catch (e) {
       setError(String(e));
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -129,7 +146,7 @@ export function AppendDialog({ onClose }: { onClose: () => void }) {
             title={!preview ? "Preview first" : undefined}
             className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
           >
-            {running ? "Appending…" : "Append into a new document"}
+            {starting || derive?.kind === "append" ? "Appending…" : "Append into a new document"}
           </button>
         </>
       }
@@ -262,7 +279,7 @@ export function AppendDialog({ onClose }: { onClose: () => void }) {
           <p className="text-xs text-red-600 dark:text-red-400">{error ?? deriveError}</p>
         )}
 
-        {running && derive && (
+        {derive?.kind === "append" && (
           <div className="flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
             <span>
               {derive.message ?? "working"} — {derive.processed}

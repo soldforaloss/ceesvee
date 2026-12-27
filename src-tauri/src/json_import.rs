@@ -310,9 +310,19 @@ impl<'de> Deserialize<'de> for JVal {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JVal, A::Error> {
-                let mut entries = Vec::new();
+                // Resolve duplicates before flattening. Replacing individual
+                // cells leaves stale descendants when the final value changes
+                // shape. Keep each key in its original position.
+                let mut entries: Vec<(String, JVal)> = Vec::new();
+                let mut positions: HashMap<String, usize> = HashMap::new();
                 while let Some((key, value)) = map.next_entry::<String, JVal>()? {
-                    entries.push((key, value));
+                    match positions.entry(key) {
+                        Entry::Occupied(e) => entries[*e.get()].1 = value,
+                        Entry::Vacant(e) => {
+                            entries.push((e.key().clone(), value));
+                            e.insert(entries.len() - 1);
+                        }
+                    }
                 }
                 Ok(JVal::Obj(entries))
             }
@@ -372,11 +382,8 @@ pub fn escape_key(key: &str) -> String {
 }
 
 fn join_path(base: &str, key: &str) -> String {
-    if base.is_empty() {
-        escape_key(key)
-    } else {
-        format!("{base}.{}", escape_key(key))
-    }
+    // Called only below a root field. Even an empty key is a real segment.
+    format!("{base}.{}", escape_key(key))
 }
 
 /// Split a flattened path back into its original key segments, undoing
@@ -816,6 +823,32 @@ impl<'de> Visitor<'de> for PlanSeed<'_> {
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON container on the pointer path")
+    }
+
+    // A scalar may be shadowed by a later occurrence of the key. Keep
+    // scanning and let the second pass validate the winning value.
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Vec::new())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<usize>, A::Error> {
@@ -1266,8 +1299,9 @@ fn located_invalid_in_file(path: &Path, e: &serde_json::Error) -> AppError {
 
 fn offset_in_file(path: &Path, line: u64, col: u64) -> Option<(u64, String)> {
     let mut file = File::open(path).ok()?;
+    skip_utf8_bom(&mut file).ok()?;
     let mut remaining = line - 1;
-    let mut pos: u64 = 0;
+    let mut pos = file.stream_position().ok()?;
     let mut chunk = vec![0u8; 64 * 1024];
     'outer: while remaining > 0 {
         let n = file.read(&mut chunk).ok()?;
@@ -1417,7 +1451,6 @@ enum TextKind {
 #[derive(Debug, Clone, Default)]
 struct FlatRecord {
     cells: Vec<(String, CellVal)>,
-    by_path: HashMap<String, usize>,
     dims: Vec<(String, Vec<JVal>)>,
     nested_paths: Vec<String>,
     /// `(path, len, primitives_only)` for every array encountered.
@@ -1425,20 +1458,9 @@ struct FlatRecord {
 }
 
 impl FlatRecord {
-    /// Insert a cell; a duplicate path replaces the earlier value
-    /// (duplicate-key last-wins).
+    /// Object keys were disambiguated while deserializing.
     fn put(&mut self, path: String, cell: CellVal) {
-        match self.by_path.entry(path) {
-            Entry::Occupied(e) => {
-                let i = *e.get();
-                self.cells[i].1 = cell;
-            }
-            Entry::Vacant(e) => {
-                let i = self.cells.len();
-                self.cells.push((e.key().clone(), cell));
-                e.insert(i);
-            }
-        }
+        self.cells.push((path, cell));
     }
 
     fn note_nested(&mut self, path: &str) {
@@ -1453,7 +1475,6 @@ impl FlatRecord {
     fn base_clone(&self) -> FlatRecord {
         FlatRecord {
             cells: self.cells.clone(),
-            by_path: self.by_path.clone(),
             ..FlatRecord::default()
         }
     }
@@ -1552,11 +1573,7 @@ fn flatten_into(
                              for inner arrays"
                         )));
                     }
-                    if let Some(dim) = rec.dims.iter_mut().find(|(p, _)| *p == path) {
-                        dim.1 = items.clone(); // duplicate key: last wins
-                    } else {
-                        rec.dims.push((path, items.clone()));
-                    }
+                    rec.dims.push((path, items.clone()));
                 }
             }
         }
@@ -1698,6 +1715,8 @@ fn expand_record(
 struct ColStat {
     present: u64,
     nulls: u64,
+    records_with_field: u64,
+    last_record: u64,
     saw_str: bool,
     saw_int: bool,
     saw_float: bool,
@@ -1844,6 +1863,12 @@ impl ScanState {
         for (path, cell) in &occ {
             let i = self.index_of[path.as_str()];
             let stat = &mut self.stats[i];
+            // An exploded array contributes many values, but counts as only
+            // one source record when computing how many records lack a field.
+            if stat.last_record != self.records {
+                stat.last_record = self.records;
+                stat.records_with_field += 1;
+            }
             match cell {
                 CellVal::Null => stat.nulls += 1,
                 CellVal::Text(text, kind) => {
@@ -2109,7 +2134,7 @@ fn scan_impl(
             inferred_type,
             present: stat.present,
             nulls: stat.nulls,
-            missing: state.records.saturating_sub(stat.present + stat.nulls),
+            missing: state.records - stat.records_with_field,
         })
         .collect();
     let n_cols = state.columns.len();
@@ -2305,8 +2330,8 @@ impl JsonImportPreviewCache {
         std::sync::Arc::clone(&self.0)
     }
 
-    pub fn get(&self, job_id: u64) -> Option<JsonImportPreview> {
-        self.0.lock().ok()?.get(&job_id).cloned()
+    pub fn get(&self, job_id: u64, consume: Option<bool>) -> Option<JsonImportPreview> {
+        crate::job::read_result(&self.0, job_id, consume)
     }
 }
 
@@ -2641,6 +2666,19 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_pointer_ignores_shadowed_scalar_at_intermediate_segment() {
+        let mut opts = options();
+        opts.pointer = Some("/data/items".into());
+        let (_dir, doc) = import_str(
+            "dup.json",
+            r#"{"data": null, "data": {"items": [{"a": 9}]}}"#,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(doc.rows()[0], vec!["9"]);
+    }
+
+    #[test]
     fn duplicate_pointer_key_last_wins_beats_a_valid_earlier_match() {
         // The last `items` is not an array of records; last-wins means the
         // import fails (the final occurrence wins) rather than silently opening
@@ -2678,6 +2716,25 @@ mod tests {
     }
 
     // ----- missing vs null ----------------------------------------------------
+
+    #[test]
+    fn duplicate_keys_replace_whole_subtrees_before_flattening() {
+        let (_dir, doc) = import_str(
+            "dup.jsonl",
+            r#"{"a":{"old":1}, "b":true, "a":{"new":2}, "b":{"ok":3}}"#,
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(doc.headers(), &["a.new", "b.ok"]);
+        assert_eq!(doc.rows()[0], vec!["2", "3"]);
+    }
+
+    #[test]
+    fn empty_parent_key_does_not_overwrite_top_level_column() {
+        let (_dir, doc) = import_str("empty.jsonl", r#"{"":{"a":1},"a":2}"#, &options()).unwrap();
+        assert_eq!(doc.headers(), &[".a", "a"]);
+        assert_eq!(doc.rows()[0], vec!["1", "2"]);
+    }
 
     #[test]
     fn missing_and_null_stay_distinct_end_to_end() {
@@ -2827,6 +2884,20 @@ mod tests {
             vec!["2", ""],
             "empty array -> one row, field missing"
         );
+    }
+
+    #[test]
+    fn exploded_column_counts_missing_records_independently_of_array_length() {
+        let mut opts = options();
+        opts.array_policy = ArrayPolicy::Explode;
+        let scan = scan_str(
+            "x.json",
+            r#"[{"items":[1,2,null]}, {"items":[]}, {"other":4}]"#,
+            &opts,
+        )
+        .unwrap();
+        let items = preview_col(&scan, "items");
+        assert_eq!((items.present, items.nulls, items.missing), (2, 1, 2));
     }
 
     #[test]
@@ -3046,6 +3117,14 @@ mod tests {
         );
         assert!(err.contains("line 1"), "{err}");
         assert!(err.contains("oops"), "{err}");
+    }
+
+    #[test]
+    fn bom_prefixed_document_errors_report_absolute_byte_offsets() {
+        let contents = "\u{feff}[1, 2, oops]";
+        let err = err_of(scan_str("bom.json", contents, &options()));
+        let expected = contents.find("oops").unwrap();
+        assert!(err.contains(&format!("byte offset {expected} ")), "{err}");
     }
 
     #[test]

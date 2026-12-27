@@ -191,8 +191,11 @@ pub fn extract_gzip(
     allow_large: bool,
     progress: &mut dyn FnMut(u64) -> AppResult<()>,
 ) -> AppResult<PathBuf> {
-    let compressed = std::fs::metadata(source)?.len();
-    let reader = flate2::read::GzDecoder::new(BufReader::new(File::open(source)?));
+    let source = util::regular_file(source)?;
+    let compressed = source.metadata()?.len();
+    // Concatenation is valid gzip (e.g. parallel compressors and appended logs).
+    // Enforce the same output cap across every member, including the last.
+    let reader = flate2::read::MultiGzDecoder::new(BufReader::new(source));
     let dest = dir.join("data.csv");
     stream_with_caps(reader, &dest, compressed, allow_large, progress)?;
     Ok(dest)
@@ -201,7 +204,7 @@ pub fn extract_gzip(
 /// List the entries of a ZIP archive for the chooser. Directories are
 /// skipped; encrypted entries are listed (flagged) but cannot be opened.
 pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ZipEntryInfo>> {
-    let mut archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))
+    let mut archive = zip::ZipArchive::new(BufReader::new(util::regular_file(path)?))
         .map_err(|e| AppError::invalid(format!("not a readable ZIP archive: {e}")))?;
     let mut out = Vec::new();
     for i in 0..archive.len() {
@@ -212,7 +215,10 @@ pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ZipEntryInfo>> {
                 .by_index_raw(i)
                 .map_err(|e| AppError::invalid(format!("unreadable ZIP entry: {e}")))?;
             (
-                entry.name().to_string(),
+                entry
+                    .name()
+                    .map_err(|e| AppError::invalid(format!("unreadable ZIP entry name: {e}")))?
+                    .into_owned(),
                 entry.compressed_size(),
                 entry.size(),
                 entry.encrypted(),
@@ -241,7 +247,8 @@ pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ZipEntryInfo>> {
                     if head.is_empty() {
                         (None, None)
                     } else {
-                        let (enc, _) = encoding::detect(&head);
+                        let (enc, _) =
+                            encoding::detect_sample(&head, head.len() as u64 == uncompressed_size);
                         let (text, _) = encoding::decode(&head, enc);
                         let delim = delimiter::detect(&text);
                         (
@@ -282,7 +289,7 @@ pub fn extract_zip_entry(
     allow_large: bool,
     progress: &mut dyn FnMut(u64) -> AppResult<()>,
 ) -> AppResult<PathBuf> {
-    let mut archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))
+    let mut archive = zip::ZipArchive::new(BufReader::new(util::regular_file(path)?))
         .map_err(|e| AppError::invalid(format!("not a readable ZIP archive: {e}")))?;
     let entry = archive.by_name(entry_name).map_err(|e| match e {
         zip::result::ZipError::UnsupportedArchive(msg) if msg.contains("Password") => {
@@ -372,6 +379,22 @@ mod tests {
     }
 
     #[test]
+    fn archives_reject_non_regular_sources_before_decompressing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        for result in [
+            list_zip_entries(path).map(|_| ()),
+            extract_zip_entry(path, "data.csv", path, false, &mut |_| Ok(())).map(|_| ()),
+            extract_gzip(path, path, false, &mut |_| Ok(())).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(AppError::InvalidArg(msg)) if msg.contains("regular file"))
+            );
+        }
+        assert!(!path.join("data.csv").exists());
+    }
+
+    #[test]
     fn gzip_round_trips_identically() {
         let root = temp_root("gz");
         let csv = b"name,qty\nAda,3\n\"multi\nline\",7\n";
@@ -388,6 +411,28 @@ mod tests {
     }
 
     #[test]
+    fn gzip_reads_concatenated_members_and_rejects_a_damaged_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_gzip(dir.path(), "first.csv.gz", b"id,name\n1,Al");
+        let second = write_gzip(dir.path(), "second.csv.gz", b"ice\n2,Bob\n");
+        let mut bytes = std::fs::read(first).unwrap();
+        bytes.extend(std::fs::read(second).unwrap());
+        let source = dir.path().join("joined.csv.gz");
+        std::fs::write(&source, &bytes).unwrap();
+        let cache = dir.path().join("cache");
+        let pending = extract_to_pending(&source, None, &cache, false, &mut |_| Ok(())).unwrap();
+        assert_eq!(
+            std::fs::read(&pending.data_path).unwrap(),
+            b"id,name\n1,Alice\n2,Bob\n"
+        );
+        drop(pending);
+        bytes.pop();
+        std::fs::write(&source, bytes).unwrap();
+        assert!(extract_to_pending(&source, None, &cache, false, &mut |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_dir(cache).unwrap().count(), 0);
+    }
+
+    #[test]
     fn zip_lists_entries_with_sniffs_and_extracts_by_name() {
         let root = temp_root("zip");
         let zip_path = write_zip(
@@ -395,7 +440,7 @@ mod tests {
             "bundle.zip",
             &[
                 ("a.csv", b"x,y\n1,2\n".as_slice()),
-                ("nested/b.tsv", b"p\tq\n3\t4\n".as_slice()),
+                ("nested/café.tsv", b"p\tq\n3\t4\n".as_slice()),
             ],
         );
         let entries = list_zip_entries(&zip_path).unwrap();
@@ -403,12 +448,15 @@ mod tests {
         let a = entries.iter().find(|e| e.name == "a.csv").unwrap();
         assert_eq!(a.likely_delimiter.as_deref(), Some(","));
         assert!(!a.encrypted);
-        let b = entries.iter().find(|e| e.name == "nested/b.tsv").unwrap();
+        let b = entries
+            .iter()
+            .find(|e| e.name == "nested/café.tsv")
+            .unwrap();
         assert_eq!(b.likely_delimiter.as_deref(), Some("\t"));
 
         let pending = extract_to_pending(
             &zip_path,
-            Some("nested/b.tsv"),
+            Some("nested/café.tsv"),
             &root.join("cache"),
             false,
             &mut |_| Ok(()),

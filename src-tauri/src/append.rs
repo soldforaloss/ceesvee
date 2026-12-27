@@ -7,6 +7,7 @@
 //! automatically become an indexed document.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +18,6 @@ use crate::document::Document;
 use crate::error::{AppError, AppResult};
 use crate::index;
 use crate::job::JobCtx;
-use crate::parse::{parse, ParseSettings};
 use crate::state::SharedDocument;
 use crate::tabular::{DocumentSource, TabularSource, CANCEL_CHECK_EVERY, DEFAULT_WINDOW};
 
@@ -132,14 +132,42 @@ fn input_headers(inputs: &[ResolvedInput]) -> AppResult<Vec<Vec<String>>> {
 
 /// Parse just the header row of a file (bounded read).
 fn file_headers(path: &Path) -> AppResult<Vec<String>> {
-    let mut bytes = std::fs::read(path)?;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(HEADER_PROBE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let complete = bytes.len() <= HEADER_PROBE_BYTES;
     bytes.truncate(HEADER_PROBE_BYTES);
-    let parsed = parse(&bytes, &ParseSettings::default())?;
-    let mut records = parsed.records;
-    if records.is_empty() {
+    let (encoding, _) = crate::encoding::detect_sample(&bytes, complete);
+    let (text, _) = crate::encoding::decode(&bytes, encoding);
+    if text.as_bytes().iter().take(8192).any(|&b| b == 0) {
+        return Err(AppError::invalid(
+            "this does not look like a delimited text file",
+        ));
+    }
+    // Only the header needs to be materialised. Padding every sampled row
+    // to the widest one can exhaust memory even for a small ragged file.
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(crate::delimiter::detect(&text))
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    let mut row = csv::StringRecord::new();
+    if !reader.read_record(&mut row)? {
         return Err(AppError::invalid("the file has no rows"));
     }
-    Ok(records.remove(0))
+    if !complete && reader.position().byte() == text.len() as u64 {
+        return Err(AppError::invalid(
+            "the header exceeds the preview limit; open the file as a tab first",
+        ));
+    }
+    let mut headers: Vec<String> = row.iter().map(str::to_owned).collect();
+    while reader.read_record(&mut row)? {
+        if row.len() > headers.len() {
+            headers.resize(row.len(), String::new());
+        }
+    }
+    Ok(headers)
 }
 
 /// Duplicate header names within one input, under the align key.
@@ -465,12 +493,17 @@ pub fn run(
         // contract: bounded owned windows, identical for both document
         // backings, with cooperative cancellation inside the reads.
         let stream = |doc: &Document,
-                      start: usize,
                       rows_in: &mut usize,
                       builder: &mut DerivedDocumentBuilder|
          -> AppResult<()> {
+            if doc.headers() != headers[i] {
+                return Err(AppError::invalid(format!(
+                    "the columns in {} differ from the preview; open the file as a tab and retry",
+                    input.name()
+                )));
+            }
             let source = DocumentSource::new(doc);
-            let mut offset = start as u64;
+            let mut offset = 0u64;
             loop {
                 let rows = source.read_rows(offset, DEFAULT_WINDOW, Some(ctx))?;
                 if rows.is_empty() {
@@ -487,7 +520,7 @@ pub fn run(
                         ctx.check()?;
                     }
                     *rows_in += 1;
-                    push(offset as usize + k - start, cells, builder)?;
+                    push(offset as usize + k, cells, builder)?;
                 }
                 let n = rows.len();
                 offset += n as u64;
@@ -503,7 +536,7 @@ pub fn run(
                 let doc = doc
                     .read()
                     .map_err(|_| AppError::Other("internal document lock error".into()))?;
-                stream(&doc, 0, &mut rows_in, &mut builder)
+                stream(&doc, &mut rows_in, &mut builder)
             }
             ResolvedInput::File { path, .. } => (|| {
                 // Stream the file through a TEMPORARY record index instead of
@@ -514,15 +547,15 @@ pub fn run(
                 let indexed = index::build_index(
                     path,
                     &input_cache_root,
-                    &index::IndexSettings::default(),
+                    &index::IndexSettings {
+                        // The schema pass always consumes the first row as headers.
+                        has_header_row: Some(true),
+                        ..Default::default()
+                    },
                     &mut |_| ctx.check(),
                 )?;
                 let temp = Document::from_index(u64::MAX, None, indexed);
-                // The schema pass consumed the first record as headers; when
-                // the index classified it as data instead, skip it here so
-                // the header line never lands in the output as a row.
-                let start = usize::from(!temp.meta().has_header_row);
-                stream(&temp, start, &mut rows_in, &mut builder)
+                stream(&temp, &mut rows_in, &mut builder)
             })(),
         };
 
@@ -533,7 +566,9 @@ pub fn run(
                 error: None,
             }),
             Err(AppError::Cancelled) => return Err(AppError::Cancelled),
-            Err(e) if options.continue_on_error => outcomes.push(InputOutcome {
+            // Only skip a whole input. A partial input or failed output
+            // write must never be reported as a successful concatenation.
+            Err(e) if options.continue_on_error && rows_in == 0 => outcomes.push(InputOutcome {
                 name: input.name().to_string(),
                 rows: rows_in,
                 error: Some(e.to_string()),
@@ -580,6 +615,7 @@ impl AppendCache {
 mod tests {
     use super::*;
     use crate::job::JobRegistry;
+    use crate::parse::{parse, ParseSettings};
     use std::sync::{Arc, RwLock};
 
     fn doc_input(name: &str, csv: &str) -> ResolvedInput {
@@ -716,6 +752,24 @@ mod tests {
         let (doc, _) = run_append(&[a], &opts).unwrap();
         // First occurrence wins for the mapping.
         assert_eq!(doc.rows()[0][0], "1");
+    }
+
+    #[test]
+    fn a_late_wide_record_cannot_be_silently_truncated_to_the_header_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.csv");
+        let mut csv = "id,name\n".to_string();
+        csv.push_str(&"1,a\n".repeat(HEADER_PROBE_BYTES / 4));
+        csv.push_str("2,b,surprise\n");
+        std::fs::write(&path, csv).unwrap();
+        let input = ResolvedInput::File {
+            name: "wide.csv".into(),
+            path,
+        };
+        let result = run_append(&[input], &options(AlignMode::Position, SchemaMode::Union));
+        assert!(result
+            .err()
+            .is_some_and(|error| error.to_string().contains("columns")));
     }
 
     #[test]

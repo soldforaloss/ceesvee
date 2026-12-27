@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { registry, type AppCommand } from "../lib/commands";
-import { bindingLabel, effectiveBindings } from "../lib/shortcuts";
+import { bindingLabel } from "../lib/shortcuts";
 import { useStore } from "../store/useStore";
 
 /**
@@ -23,10 +23,7 @@ export function CommandPalette() {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const bindings = useMemo(
-    () => effectiveBindings(registry.defaultBindings(), overrides),
-    [overrides],
-  );
+  const bindings = registry.bindings(overrides).byId;
 
   // Reset on every open; honour a requested argument mode (e.g. Ctrl+G).
   useEffect(() => {

@@ -1,11 +1,11 @@
-import { formatNumber } from "../lib/format";
 import { delimiterLabel, encodingLabel } from "../lib/labels";
 import { formatBytes } from "../lib/save";
-import { useActiveMeta, useStore } from "../store/useStore";
+import { hasUnsavedChanges, useActiveMeta, useStore } from "../store/useStore";
+import { SelectionTotals } from "./SelectionTotals";
 
 export function StatusBar() {
   const meta = useActiveMeta();
-  const selection = useStore((s) => s.selection);
+  const dirty = useStore((s) => meta != null && hasUnsavedChanges(s, meta));
   const busy = useStore((s) => s.busy);
   const clearFilter = useStore((s) => s.clearFilter);
   const fileJobs = useStore((s) => s.fileJobs);
@@ -32,7 +32,7 @@ export function StatusBar() {
       : null;
 
   return (
-    <div className="flex h-7 shrink-0 items-center gap-3 border-t border-zinc-200 bg-zinc-50 px-3 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+    <div className="flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap lg:gap-3 border-t border-zinc-200 bg-zinc-50 px-3 text-xs text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
       {meta ? (
         <>
           <span className="tabular-nums">
@@ -82,7 +82,7 @@ export function StatusBar() {
           <span>{delimiterLabel(meta.delimiter)}</span>
           <Sep />
           <span className="uppercase">{meta.lineEnding}</span>
-          {meta.dirty && (
+          {dirty && (
             <>
               <Sep />
               <span className="text-violet-600 dark:text-violet-400">● unsaved</span>
@@ -95,31 +95,7 @@ export function StatusBar() {
 
       <div className="flex-1" />
 
-      {selection && selection.count > 1 && (
-        <span className="tabular-nums">
-          {selection.count.toLocaleString()} selected
-          {selection.numericCount > 0 && (
-            <>
-              {"  ·  "}sum {formatNumber(selection.sum)}
-              {selection.avg !== null && (
-                <>
-                  {"  ·  "}avg {formatNumber(selection.avg)}
-                </>
-              )}
-              {selection.min !== null && (
-                <>
-                  {"  ·  "}min {formatNumber(selection.min)}
-                </>
-              )}
-              {selection.max !== null && (
-                <>
-                  {"  ·  "}max {formatNumber(selection.max)}
-                </>
-              )}
-            </>
-          )}
-        </span>
-      )}
+      <SelectionTotals />
 
       {fileJob && (
         <span className="flex items-center gap-1.5 tabular-nums text-violet-600 dark:text-violet-400">

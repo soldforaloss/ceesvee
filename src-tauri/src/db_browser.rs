@@ -270,7 +270,7 @@ fn object_schema_hash(conn: &Connection, name: &str) -> AppResult<String> {
     hasher.update(sql.unwrap_or_default().as_bytes());
     let mut stmt = conn.prepare(
         "SELECT name, type, \"notnull\", COALESCE(dflt_value, ''), pk
-         FROM pragma_table_info(?1) ORDER BY cid",
+         FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid",
     )?;
     let mut rows = stmt.query([name])?;
     while let Some(row) = rows.next()? {
@@ -345,12 +345,12 @@ fn read_schema_info(conn: &Connection) -> AppResult<DbSchemaInfo> {
 }
 
 fn read_object_info(conn: &Connection, name: &str, kind: &str) -> AppResult<DbObjectInfo> {
-    // Columns + primary key.
+    // Match SELECT *: include generated columns, exclude hidden vtab columns.
     let mut columns = Vec::new();
     let mut pk: Vec<(i64, String)> = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT name, type, \"notnull\", dflt_value, pk
-         FROM pragma_table_info(?1) ORDER BY cid",
+         FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid",
     )?;
     let mut rows = stmt.query([name])?;
     while let Some(row) = rows.next()? {
@@ -488,21 +488,30 @@ pub(crate) fn row_estimate(conn: &Connection, name: &str, kind: &str) -> AppResu
 // The table backing (indexed read-only opens)
 // ---------------------------------------------------------------------------
 
+/// A declared column can shadow any of the three aliases for SQLite's
+/// internal rowid. Never use user data as a unique integer paging key.
+fn rowid_alias(headers: &[String]) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"]
+        .into_iter()
+        .find(|alias| !headers.iter().any(|name| name.eq_ignore_ascii_case(alias)))
+}
+
 /// How windows are addressed within the object.
 enum Paging {
     /// Ordinary rowid table: anchors are rowids every [`ANCHOR_EVERY`] rows.
     /// Handles arbitrary rowid gaps — anchors store ACTUAL rowids and reads
     /// seek `rowid >= anchor`, never `rowid = offset`.
-    Rowid { anchors: Vec<i64> },
+    Rowid {
+        key: &'static str,
+        anchors: Vec<i64>,
+    },
     /// WITHOUT ROWID table: keyset paging over the primary-key columns
     /// (row-value comparison), anchors store the key values.
     Keyset {
         key_cols: Vec<String>,
         anchors: Vec<Vec<Value>>,
     },
-    /// Views have no key to seek on: plain LIMIT/OFFSET paging. O(offset)
-    /// per window — acceptable for views, which the browser treats as
-    /// derived/preview surfaces; tables never use this.
+    /// Views and tables shadowing all rowid aliases have no seekable key.
     Offset,
 }
 
@@ -526,7 +535,7 @@ impl DbTableBacking {
     #[cfg(test)]
     fn anchor_count(&self) -> usize {
         match &self.paging {
-            Paging::Rowid { anchors } => anchors.len(),
+            Paging::Rowid { anchors, .. } => anchors.len(),
             Paging::Keyset { anchors, .. } => anchors.len(),
             Paging::Offset => 0,
         }
@@ -562,12 +571,12 @@ impl VirtualRows for DbTableBacking {
 
         let limit = (end - start) as i64;
         let (sql, params): (String, Vec<Value>) = match &self.paging {
-            Paging::Rowid { anchors } => {
+            Paging::Rowid { key, anchors } => {
                 let ai = start / ANCHOR_EVERY;
                 let gap = (start - ai * ANCHOR_EVERY) as i64;
                 (
                     format!(
-                        "SELECT * FROM {} WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2 OFFSET ?3",
+                        "SELECT * FROM {} WHERE {key} >= ?1 ORDER BY {key} LIMIT ?2 OFFSET ?3",
                         self.from
                     ),
                     vec![
@@ -649,11 +658,11 @@ pub(crate) fn build_table_backing(
     object: &str,
     ctx: Option<&JobCtx>,
 ) -> AppResult<(Vec<String>, DbTableBacking)> {
-    let conn = safe_query::open_guarded(canonical)?;
+    let mut conn = safe_query::open_guarded(canonical)?;
     if let Some(ctx) = ctx {
         // Long statements abort through the progress handler; the explicit
         // checks between phases catch cancellation on tiny tables too.
-        safe_query::install_cancel_handler(&conn, ctx.cancel_token())?;
+        safe_query::install_cancel_handler(&mut conn, ctx.cancel_token())?;
         ctx.check()?;
     }
     let (name, kind) = resolve_object(&conn, object)?;
@@ -667,7 +676,9 @@ pub(crate) fn build_table_backing(
     let mut headers: Vec<String> = Vec::new();
     let mut pk: Vec<(i64, String)> = Vec::new();
     {
-        let mut stmt = conn.prepare("SELECT name, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let mut stmt = conn.prepare(
+            "SELECT name, pk FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid",
+        )?;
         let mut rows = stmt.query([&name])?;
         while let Some(row) = rows.next()? {
             let col: String = row.get(0)?;
@@ -692,10 +703,7 @@ pub(crate) fn build_table_backing(
     }
 
     // One ordered scan over the paging key: exact count + anchors.
-    let (n_rows, paging) = if kind == "view" {
-        let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {from}"), [], |r| r.get(0))?;
-        (n.max(0) as usize, Paging::Offset)
-    } else if without_rowid {
+    let (n_rows, paging) = if without_rowid {
         let key_cols: Vec<String> = pk.iter().map(|(_, n)| n.clone()).collect();
         if key_cols.is_empty() {
             // A WITHOUT ROWID table always has a PK; defensive fallback.
@@ -728,8 +736,8 @@ pub(crate) fn build_table_backing(
             }
         }
         (count, Paging::Keyset { key_cols, anchors })
-    } else {
-        let mut stmt = conn.prepare(&format!("SELECT rowid FROM {from} ORDER BY rowid"))?;
+    } else if let Some(key) = rowid_alias(&headers).filter(|_| kind == "table") {
+        let mut stmt = conn.prepare(&format!("SELECT {key} FROM {from} ORDER BY {key}"))?;
         let mut rows = stmt.query([])?;
         let mut anchors: Vec<i64> = Vec::new();
         let mut count = 0usize;
@@ -744,7 +752,10 @@ pub(crate) fn build_table_backing(
                 }
             }
         }
-        (count, Paging::Rowid { anchors })
+        (count, Paging::Rowid { key, anchors })
+    } else {
+        let n: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {from}"), [], |r| r.get(0))?;
+        (n.max(0) as usize, Paging::Offset)
     };
 
     if let Some(ctx) = ctx {
@@ -752,7 +763,7 @@ pub(crate) fn build_table_backing(
     }
     // The backing outlives the open job: detach the job's cancel poll so a
     // long-dead flag is never consulted on ordinary reads.
-    safe_query::clear_cancel_handler(&conn)?;
+    safe_query::clear_cancel_handler(&mut conn)?;
 
     let n_cols = headers.len();
     Ok((
@@ -804,11 +815,11 @@ pub(crate) fn import_table(
     force: bool,
     ctx: Option<&JobCtx>,
 ) -> AppResult<Document> {
-    let conn = safe_query::open_guarded(canonical)?;
+    let mut conn = safe_query::open_guarded(canonical)?;
     if let Some(ctx) = ctx {
         // Long statements abort through the progress handler; the explicit
         // checks between phases catch cancellation on tiny tables too.
-        safe_query::install_cancel_handler(&conn, ctx.cancel_token())?;
+        safe_query::install_cancel_handler(&mut conn, ctx.cancel_token())?;
         ctx.check()?;
     }
 
@@ -831,7 +842,9 @@ pub(crate) fn import_table(
     let mut headers: Vec<String> = Vec::new();
     let mut decls: Vec<String> = Vec::new();
     {
-        let mut stmt = tx.prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")?;
+        let mut stmt = tx.prepare(
+            "SELECT name, type FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid",
+        )?;
         let mut rows = stmt.query([&name])?;
         while let Some(row) = rows.next()? {
             headers.push(row.get(0)?);
@@ -886,8 +899,9 @@ pub(crate) fn import_table(
     // Stream every row. Ordinary tables order by rowid for a deterministic
     // result; WITHOUT ROWID tables iterate in primary-key order naturally,
     // and views have no rowid to order on.
-    let sql = if kind == "table" && !is_without_rowid(&tx, &name)? {
-        format!("SELECT * FROM {from} ORDER BY rowid")
+    let rowid_table = kind == "table" && !is_without_rowid(&tx, &name)?;
+    let sql = if let Some(key) = rowid_alias(&headers).filter(|_| rowid_table) {
+        format!("SELECT * FROM {from} ORDER BY {key}")
     } else {
         format!("SELECT * FROM {from}")
     };
@@ -897,10 +911,20 @@ pub(crate) fn import_table(
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         let mut count = 0u64;
+        let mut bytes = 0u64;
         while let Some(row) = rows.next()? {
             let mut cells = Vec::with_capacity(n_cols);
+            bytes = bytes.saturating_add(ROW_OVERHEAD);
             for i in 0..n_cols {
-                cells.push(safe_query::value_to_text(row.get_ref(i)?).unwrap_or_default());
+                let cell = safe_query::value_to_text(row.get_ref(i)?).unwrap_or_default();
+                bytes = bytes.saturating_add(CELL_OVERHEAD + cell.len() as u64);
+                if !force && bytes > memory_threshold {
+                    return Err(AppError::invalid(format!(
+                        "importing '{name}' exceeds the memory limit; open it read-only instead, \
+                         or import anyway"
+                    )));
+                }
+                cells.push(cell);
             }
             records.push(cells);
             count += 1;
@@ -1333,6 +1357,49 @@ mod tests {
     // ----- table backing ----------------------------------------------------
 
     #[test]
+    fn generated_columns_keep_headers_aligned_in_both_open_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db(
+            dir.path(),
+            "CREATE TABLE t(a INTEGER, b INTEGER AS (a + 1), c TEXT, d TEXT AS (upper(c)) STORED);
+             INSERT INTO t(a,c) VALUES (1, 'last');",
+        );
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let conn = safe_query::open_guarded(&canonical).unwrap();
+        let schema = read_schema_info(&conn).unwrap();
+        assert_eq!(schema.objects[0].columns.len(), 4);
+        let (headers, backing) = backing_for(&path, "t");
+        assert_eq!(headers, ["a", "b", "c", "d"]);
+        assert_eq!(
+            backing.read_rows(0, 1).unwrap()[0],
+            ["1", "2", "last", "LAST"]
+        );
+        let d = import_table(&canonical, "t", 1, u64::MAX, false, None).unwrap();
+        assert_eq!(d.headers(), headers);
+        assert_eq!(d.rows()[0], ["1", "2", "last", "LAST"]);
+    }
+
+    #[test]
+    fn rowid_named_data_columns_do_not_become_paging_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db(
+            dir.path(),
+            "CREATE TABLE t(RowID TEXT, _ROWID_ TEXT, value TEXT);
+             INSERT INTO t VALUES ('z', 'b', 'first'), ('a', 'a', 'last');
+             CREATE TABLE all_names(rowid TEXT, oid TEXT, _rowid_ TEXT);
+             INSERT INTO all_names VALUES ('a','b','c');",
+        );
+        let (_, backing) = backing_for(&path, "t");
+        assert_eq!(backing.read_rows(0, 1).unwrap()[0][2], "first");
+        assert_eq!(backing.read_rows(1, 2).unwrap()[0][2], "last");
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let d = import_table(&canonical, "t", 1, u64::MAX, false, None).unwrap();
+        assert_eq!(d.rows()[0][2], "first");
+        let (_, no_key) = backing_for(&path, "all_names");
+        assert_eq!(no_key.read_rows(0, 1).unwrap()[0], ["a", "b", "c"]);
+    }
+
+    #[test]
     fn rowid_paging_survives_gaps_and_windows_exactly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gaps.sqlite");
@@ -1569,6 +1636,25 @@ mod tests {
             schema.column(&ids[3]).map(|c| c.logical_type),
             Some(LogicalType::Boolean)
         );
+    }
+
+    #[test]
+    fn import_memory_limit_also_applies_to_rows_beyond_the_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = make_db(
+            dir.path(),
+            "CREATE TABLE t(v TEXT);
+             WITH RECURSIVE nums(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM nums WHERE i<1000)
+             INSERT INTO t SELECT 'x' FROM nums;
+             INSERT INTO t VALUES (printf('%100000s', 'x'));",
+        );
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let err = import_table(&canonical, "t", 1, 80_000, false, None)
+            .err()
+            .expect("the large final value pushes the import over the limit");
+        assert!(err.to_string().contains("memory"));
+        let d = import_table(&canonical, "t", 1, 80_000, true, None).unwrap();
+        assert_eq!(d.rows()[1000][0].len(), 100_000);
     }
 
     #[test]

@@ -205,7 +205,11 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     let lo = rank.floor() as usize;
     let hi = rank.ceil() as usize;
     let t = rank - lo as f64;
-    sorted[lo] + (sorted[hi] - sorted[lo]) * t
+    if lo == hi {
+        sorted[lo]
+    } else {
+        analyze::interpolate(sorted[lo], sorted[hi], t)
+    }
 }
 
 fn median_of(sorted: &[f64]) -> f64 {
@@ -303,10 +307,20 @@ fn group_stats(
         for (key, mut values) in numeric {
             values.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
             let n = values.len();
-            let mean = values.iter().sum::<f64>() / n as f64;
+            let mean = values
+                .iter()
+                .enumerate()
+                .fold(0.0, |mean, (i, &v)| analyze::update_mean(mean, v, i + 1));
             let median = median_of(&values);
-            let std_dev = if n > 1 {
-                (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt()
+            let scale = values[0].abs().max(values[n - 1].abs());
+            let std_dev = if n > 1 && scale > 0.0 {
+                // Normalize before squaring to avoid overflowing the variance.
+                let mean_scaled = mean / scale;
+                let squared = values
+                    .iter()
+                    .map(|v| (v / scale - mean_scaled).powi(2))
+                    .sum::<f64>();
+                scale * (squared / (n - 1) as f64).sqrt()
             } else {
                 0.0
             };
@@ -465,11 +479,7 @@ fn flag_reason(
             .then(|| "not in the allowed values".to_string()),
         OutlierMethod::PatternMismatch { .. } => {
             let re = matcher?;
-            let full = re
-                .find(t)
-                .map(|m| m.start() == 0 && m.end() == t.len())
-                .unwrap_or(false);
-            (!full).then(|| "does not match the expected pattern".to_string())
+            (!re.is_match(t)).then(|| "does not match the expected pattern".to_string())
         }
     }
 }
@@ -527,9 +537,11 @@ pub fn scan(doc: &Document, spec: &OutlierSpec, ctx: &JobCtx) -> AppResult<Outli
 
 fn compile_matcher(method: &OutlierMethod) -> AppResult<Option<regex::Regex>> {
     match method {
-        OutlierMethod::PatternMismatch { pattern } => regex::Regex::new(pattern)
-            .map(Some)
-            .map_err(|e| AppError::invalid(format!("invalid pattern: {e}"))),
+        OutlierMethod::PatternMismatch { pattern } => {
+            regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
+                .map(Some)
+                .map_err(|e| AppError::invalid(format!("invalid pattern: {e}")))
+        }
         _ => Ok(None),
     }
 }
@@ -704,6 +716,38 @@ mod tests {
         let registry = JobRegistry::default();
         let ctx = registry.begin("outlier", None, |_| {});
         scan(d, s, &ctx).unwrap()
+    }
+
+    #[test]
+    fn remove_rows_accepts_longer_whole_cell_regex_alternatives() {
+        let d = doc("code\na\nab\nabc\n");
+        let s = spec(
+            OutlierMethod::PatternMismatch {
+                pattern: "a|ab".into(),
+            },
+            0,
+        );
+        let changes = action_changes(&d, &s, OutlierAction::RemoveRows).unwrap();
+        assert_eq!(changes.remove_rows, [2]);
+    }
+
+    #[test]
+    fn large_values_report_finite_mean_and_standard_deviation() {
+        let d = doc("number\n1e308\n1e308\n0\n");
+        let report = run(&d, &spec(OutlierMethod::ZScore { threshold: 1.0 }, 0));
+        assert!(report.groups[0].mean.unwrap().is_finite());
+        assert!(report.groups[0].std_dev.unwrap().is_finite());
+        assert_eq!(report.flagged, 1);
+        assert_eq!(report.sample[0].value, "0");
+    }
+
+    #[test]
+    fn extreme_opposite_values_have_a_finite_median() {
+        assert_eq!(median_of(&[-1e308, 1e308]), 0.0);
+        let d = doc("number\n-1e308\n1e308\n");
+        let s = spec(OutlierMethod::Mad { threshold: 3.5 }, 0);
+        let changes = action_changes(&d, &s, OutlierAction::ReplaceMedian).unwrap();
+        assert!(changes.changes.is_empty());
     }
 
     #[test]

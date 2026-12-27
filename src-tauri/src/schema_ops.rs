@@ -309,11 +309,19 @@ fn scan_column(
             CellState::Missing => out.counts.missing += 1,
             CellState::NullToken => out.counts.null_token += 1,
             CellState::Empty => out.counts.empty += 1,
-            CellState::Valid(_) => {
+            CellState::Valid(value) => {
                 out.counts.valid += 1;
                 if collect_changes {
-                    if let Some(canonical) = schema::canonical_text(&schema, cell) {
+                    if let Some(canonical) = schema::canonical_for_storage(&schema, cell) {
                         if canonical != cell {
+                            // The declaration survives conversion. In particular a
+                            // valid number must not become a configured null token.
+                            if schema::classify(Some(&canonical), &schema) != CellState::Valid(value) {
+                                return Err(AppError::invalid(format!(
+                                    "conversion would change the value at row {} under the current schema. Check null tokens and input formats",
+                                    r + 1
+                                )));
+                            }
                             if out.convert_samples.len() < max_samples {
                                 out.convert_samples.push(ConvertSample {
                                     row: r,
@@ -524,38 +532,46 @@ pub fn apply_validated_cells(
     doc: &mut Document,
     changes: Vec<(usize, usize, String)>,
 ) -> AppResult<usize> {
-    let mut advisory: Vec<(usize, usize, String, String)> = Vec::new();
-    for (row, col, value) in &changes {
+    let (recorded, issues) = validate_cells(doc, &changes)?;
+    doc.set_cells(changes)?;
+    doc.record_schema_issues(issues);
+    Ok(recorded)
+}
+
+/// Check all changes before even a structural edit (e.g. a growing paste).
+/// Keep only the latest issues that can actually appear in the document.
+pub fn validate_cells(
+    doc: &Document,
+    changes: &[(usize, usize, String)],
+) -> AppResult<(usize, std::collections::VecDeque<SchemaIssue>)> {
+    let mut recorded = 0;
+    let mut advisory = std::collections::VecDeque::new();
+    for (row, col, value) in changes {
         let Some(schema) = doc.column_schema_at(*col) else {
             continue;
         };
         if let Err(reason) = schema::validate_value(schema, value) {
-            match schema.validation_mode {
-                ValidationMode::Strict => {
-                    return Err(AppError::invalid(format!(
-                        "invalid value for column \"{}\": {reason}",
-                        schema.name
-                    )));
-                }
-                ValidationMode::Advisory => {
-                    advisory.push((*row, *col, schema.column_id.clone(), reason));
-                }
+            if schema.validation_mode == ValidationMode::Strict {
+                return Err(AppError::invalid(format!(
+                    "invalid value for column \"{}\": {reason}",
+                    schema.name
+                )));
             }
+            recorded += 1;
+            if advisory.len() == schema::MAX_SCHEMA_ISSUES {
+                advisory.pop_front();
+            }
+            advisory.push_back(SchemaIssue::new(
+                *row,
+                *col,
+                &schema.column_id,
+                value,
+                reason,
+                doc.revision(),
+            ));
         }
     }
-    doc.set_cells(changes.clone())?;
-    let revision = doc.revision();
-    let recorded = advisory.len();
-    // Values re-read from the change list so the issue echoes what was set.
-    let by_coord: HashMap<(usize, usize), &str> = changes
-        .iter()
-        .map(|(r, c, v)| ((*r, *c), v.as_str()))
-        .collect();
-    doc.record_schema_issues(advisory.into_iter().map(|(row, col, column_id, reason)| {
-        let value = by_coord.get(&(row, col)).copied().unwrap_or("");
-        SchemaIssue::new(row, col, column_id, value, reason, revision)
-    }));
-    Ok(recorded)
+    Ok((recorded, advisory))
 }
 
 // ---------------------------------------------------------------------------
@@ -621,6 +637,57 @@ mod tests {
     }
 
     // ----- acceptance: conversion previewed + applied as ONE undo ----------
+
+    #[test]
+    fn conversion_preserves_the_active_decimal_separator_and_cell_value() {
+        for logical in [LogicalType::Decimal, LogicalType::Float] {
+            let mut doc = doc_from_csv("n,x\n\"01,234\",a\n\"1.234,50\",b\n");
+            let id = declare_with(&mut doc, 0, logical, |schema| {
+                schema.locale = Some("de-DE".into());
+            });
+            let schema = doc.column_schema_at(0).unwrap().clone();
+            let expected = schema::classify(Some("01,234"), &schema);
+            let preview = convert_preview(&doc, &id, 10, None).unwrap();
+            assert_eq!(preview.changed, 2);
+            assert_eq!(preview.samples[0].after, "1,234");
+            apply_conversion(
+                &mut doc,
+                &id,
+                preview.revision,
+                preview.schema_revision,
+                None,
+            )
+            .unwrap();
+            assert_eq!(schema::classify(Some(&doc.rows()[0][0]), &schema), expected);
+            assert_eq!(convert_preview(&doc, &id, 10, None).unwrap().changed, 0);
+            doc.undo().unwrap();
+            assert_eq!(doc.rows()[0][0], "01,234");
+        }
+    }
+
+    #[test]
+    fn conversion_does_not_make_a_custom_format_unreadable() {
+        let mut doc = doc_from_csv("date\n31.01.2024\n");
+        let id = declare_with(&mut doc, 0, LogicalType::Date, |schema| {
+            schema.input_formats = Some(vec!["%d.%m.%Y".into()]);
+        });
+        let error = convert_preview(&doc, &id, 10, None).unwrap_err();
+        assert!(error.to_string().contains("input formats"));
+        assert_eq!(doc.rows()[0][0], "31.01.2024");
+    }
+
+    #[test]
+    fn conversion_cannot_change_a_valid_cell_into_a_null_token() {
+        let mut doc = doc_from_csv("n\n000\n");
+        let id = declare_with(&mut doc, 0, LogicalType::Integer, |schema| {
+            schema.null_tokens = vec!["0".into()];
+        });
+        assert!(convert_preview(&doc, &id, 10, None).is_err());
+        let (rev, schema_rev) = (doc.revision(), doc.schema_revision());
+        assert!(apply_conversion(&mut doc, &id, rev, schema_rev, None).is_err());
+        assert_eq!(doc.rows()[0][0], "000");
+        assert!(!doc.is_dirty());
+    }
 
     #[test]
     fn conversion_applies_as_one_undo_operation() {
@@ -742,6 +809,38 @@ mod tests {
         assert!(!doc.is_dirty());
         assert!(!doc.can_undo());
         assert!(doc.schema_issues().is_empty(), "strict records no issue");
+    }
+
+    #[test]
+    fn a_strict_violation_in_a_growing_paste_leaves_everything_untouched() {
+        let mut doc = doc_from_csv("a,n\nx,1\ny,2\n");
+        declare_with(&mut doc, 1, LogicalType::Integer, |s| {
+            s.validation_mode = ValidationMode::Strict;
+        });
+        doc.set_filter(vec![1]).unwrap();
+        let rev = doc.revision();
+        let block = vec![
+            vec!["ok".into(), "3".into(), "extra".into()],
+            vec!["other".into(), "bad".into()],
+        ];
+        assert!(doc.paste(0, 0, block, &Default::default()).is_err());
+        assert_eq!((doc.visible_len(), doc.n_rows(), doc.n_cols()), (1, 2, 2));
+        assert_eq!(doc.rows()[1], ["y", "2"]);
+        assert_eq!(doc.revision(), rev);
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn pasted_advisory_values_are_recorded_at_their_source_rows() {
+        let mut doc = doc_from_csv("n\n1\n2\n");
+        declare(&mut doc, 0, LogicalType::Integer);
+        doc.set_filter(vec![1]).unwrap();
+        doc.paste(0, 0, vec![vec!["bad".into()]], &Default::default())
+            .unwrap();
+        let issues = doc.schema_issues();
+        assert_eq!(issues.len(), 1);
+        assert_eq!((issues[0].row, issues[0].revision), (1, doc.revision()));
+        assert_eq!(doc.rows()[0][0], "1");
     }
 
     #[test]

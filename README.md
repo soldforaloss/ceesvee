@@ -89,15 +89,23 @@ and faithful on large, real-world delimited files.**
   badges, with numeric columns right-aligned and a column-summaries panel
   (count, blanks, unique values, min / max / mean).
 - Hide, **pin**, and drag-reorder columns; auto-fit widths; wrap long text.
-- Tabs for multiple open files, a recent-files list, and **drag-and-drop** to open.
+- Select several files with **Open** (`Ctrl+O`) or drop them into the app.
+  Each file opens in its own tab. **Reopen last closed file** (`Ctrl+Shift+T`)
+  reopens a saved path from this session. **Clear recent files** clears both
+  lists without deleting anything on disk.
 - **Follow mode** — tail a growing CSV log live (read-only), with
   pause/resume, new-row filtering, and rotation/truncation detection.
 - Status bar with row/column counts, encoding, delimiter, line endings, and live
-  selection stats (count, sum, average, min, max).
+  selection stats (count, sum, average, min, max). Click a statistic to copy
+  its value at full calculation precision, including across reordered columns.
 
 **Editing**
 
 - Inline cell editing with Excel-like keyboard navigation.
+- **Save all changed tabs** (`Ctrl+Alt+S`) saves data files in tab order,
+  prompting for a path when needed. Cancelling or encountering an error
+  stops the batch. Earlier saves remain on disk. Save the project separately
+  to keep workspace changes.
 - **Typed edit validation** — when a column has a declared schema, cell
   edits are checked against its logical type: strict mode blocks an
   invalid edit with an inline reason, advisory mode accepts it and records
@@ -113,8 +121,9 @@ and faithful on large, real-world delimited files.**
   recorded advisory issues distinctly. A changed-field indicator, copy, and
   jump-to-grid-column sit on each field; navigate previous / next / go-to
   across the _visible_ records (filters and view sorts respected). A draft
-  commits every changed field as one undo step; strict-invalid drafts cannot
-  commit; unsaved drafts prompt on navigation (or auto-save, per preference).
+  commits every changed field as one undo step. Strict validation can block a
+  commit. Unsaved drafts prompt on navigation or auto-save if enabled.
+  Save includes the current draft, even with the form closed.
   Fields can be grouped, hidden, and shown compact or comfortable; indexed
   documents open the form read-only. The header carries a row bookmark strip
   (star, flag, tags, and a row note) and every field shows a cell-note
@@ -164,7 +173,7 @@ and faithful on large, real-world delimited files.**
 
 - **Atomic saves** — Save streams through a temporary file that is fsynced and
   renamed into place, so a crash or a full disk can never leave a half-written
-  file behind; optional single or rolling `.bak` backups.
+  file behind. You can keep the previous version as a single `.bak` backup.
 - **Data-fidelity diagnostics** — a cancellable background scan reports import
   damage (malformed bytes, ragged records with their source line numbers),
   replacement characters, mixed-type columns, blank-heavy columns, edge
@@ -178,7 +187,8 @@ and faithful on large, real-world delimited files.**
   when another program changes it, offers reload / ignore / save-as / open the
   disk copy side by side instead of clobbering anything.
 - **Quit protection** — closing the window with unsaved tabs prompts to save
-  all (aborting if any save fails), discard all, or cancel.
+  all, discard all, or cancel. Save All includes record drafts in background
+  tabs. If a save fails, the window stays open.
 - **Crash recovery** (opt-in) — an append-only local edit journal that
   replays your unsaved work after a crash, without ever touching the
   source file. Changed sources recover as copies; journals clean up on
@@ -369,6 +379,10 @@ and faithful on large, real-world delimited files.**
   sidecar written atomically — never inside the CSV.
 - Multi-column **sort** (ascending/descending per key).
 - **Find & replace** — plain text or regex, scoped to a selection or the whole file.
+  **In selection** follows the highlighted cells, skipping hidden columns.
+  Whole-file searches include hidden columns and identify hidden hits. Use
+  Enter or Shift+Enter to step through results. Undo reverses an entire
+  Replace all in one step.
 
 **Comfort**
 
@@ -414,8 +428,8 @@ and faithful on large, real-world delimited files.**
 
 **Prerequisites**
 
-- [Node.js](https://nodejs.org/) 18+ and npm
-- [Rust](https://www.rust-lang.org/tools/install) (stable)
+- [Node.js](https://nodejs.org/) 20.19+ (20.x), 22.13+ (22.x), or 24+ and npm
+- [Rust](https://www.rust-lang.org/tools/install) 1.90+ (stable)
 - Platform Tauri prerequisites — see the
   [Tauri v2 prerequisites guide](https://v2.tauri.app/start/prerequisites/).
   On Windows you need **WebView2** (preinstalled on Windows 11) and the
@@ -473,6 +487,9 @@ thread so the interface never blocks.
 See [`src-tauri/src`](src-tauri/src) for the core and [`src`](src) for the UI.
 
 ## Development
+
+See the [desktop audit](docs/audit.md) and [performance measurements](docs/performance.md)
+for the tested platforms, benchmark inputs, and known limitations.
 
 ```bash
 npm run tauri dev      # run the app with hot reload

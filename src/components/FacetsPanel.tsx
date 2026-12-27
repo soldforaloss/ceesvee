@@ -42,6 +42,7 @@ export function FacetsPanel() {
   const convertToFilter = useStore((s) => s.convertFacetsToFilter);
   const syncFacets = useStore((s) => s.syncFacets);
   const setModal = useStore((s) => s.setModal);
+  const dragId = useRef<string | null>(null);
 
   // Recompute when the panel opens or the active document changes (selection
   // changes drive their own debounced sync from the store).
@@ -112,7 +113,7 @@ export function FacetsPanel() {
         </button>
       </div>
 
-      <AddFacetBar meta={meta} onAdd={addFacet} />
+      <AddFacetBar key={meta.id} meta={meta} onAdd={addFacet} />
 
       {facets.error && (
         <p className="mx-3 mt-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
@@ -131,6 +132,7 @@ export function FacetsPanel() {
               <FacetCard
                 key={spec.id}
                 spec={spec}
+                dragId={dragId}
                 result={results?.facets.find((f) => f.id === spec.id) ?? null}
                 headers={meta.headers}
                 columnIds={meta.columnIds}
@@ -233,11 +235,13 @@ function AddFacetBar({
  * a type-appropriate body. Draggable to reorder. */
 function FacetCard({
   spec,
+  dragId,
   result,
   headers,
   columnIds,
 }: {
   spec: FacetSpec;
+  dragId: React.MutableRefObject<string | null>;
   result: FacetResult | null;
   headers: string[];
   columnIds: string[];
@@ -249,7 +253,6 @@ function FacetCard({
   const clearFacet = useStore((s) => s.clearFacet);
   const copyFacet = useStore((s) => s.copyFacet);
   const reorderFacet = useStore((s) => s.reorderFacet);
-  const dragId = useRef<string | null>(null);
 
   const title = isColumnScoped(spec.kind)
     ? `${columnName(headers, columnIds, spec.columnId)} · ${FACET_KIND_LABELS[spec.kind]}`
@@ -267,6 +270,7 @@ function FacetCard({
     <li
       draggable
       onDragStart={() => (dragId.current = spec.id)}
+      onDragEnd={() => (dragId.current = null)}
       onDragOver={(e) => e.preventDefault()}
       onDrop={() => onDrop(spec.id)}
       className={`rounded-lg border ${

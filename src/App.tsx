@@ -1,86 +1,72 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useState } from "react";
+import { lazy, memo, useCallback, useEffect, useState } from "react";
 
-import { AnnotationExportDialog } from "./components/AnnotationExportDialog";
-import { AnnotationsPanel } from "./components/AnnotationsPanel";
-import { AppendDialog } from "./components/AppendDialog";
 import { ArchiveEntryDialog } from "./components/ArchiveEntryDialog";
 import { CellEditorDialog } from "./components/CellEditorDialog";
-import { ChangesPanel } from "./components/ChangesPanel";
-import { ClusterDialog } from "./components/ClusterDialog";
 import { ColumnExplorerPanel } from "./components/ColumnExplorerPanel";
 import { CommandPalette } from "./components/CommandPalette";
-import { CompareDialog } from "./components/CompareDialog";
-import { CopyAsDialog } from "./components/CopyAsDialog";
-import { CrossValDialog } from "./components/CrossValDialog";
-import { DatabaseDialog } from "./components/DatabaseDialog";
-import { DbExportDialog } from "./components/DbExportDialog";
-import { SqlWorkspaceDialog } from "./components/SqlWorkspaceDialog";
-import { PasteSpecialDialog } from "./components/PasteSpecialDialog";
-import { PiiDialog } from "./components/PiiDialog";
-import { DedupDialog } from "./components/DedupDialog";
-import { DialectDialog } from "./components/DialectDialog";
-import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { EmptyState } from "./components/EmptyState";
 import { EncodingIssuesDialog } from "./components/EncodingIssuesDialog";
-import { ExportDialog } from "./components/ExportDialog";
 import { ExternalChangeDialog } from "./components/ExternalChangeDialog";
 import { FacetsPanel } from "./components/FacetsPanel";
-import { FilterDialog } from "./components/FilterDialog";
 import { FindBar } from "./components/FindBar";
 import { FollowBar } from "./components/FollowBar";
 import { FormView } from "./components/FormView";
-import { ViewsDialog } from "./components/ViewsDialog";
 import { ViewWarningBar } from "./components/ViewWarningBar";
-import { Grid } from "./components/Grid";
-import { GroupByDialog } from "./components/GroupByDialog";
 import { NoteEditorDialog } from "./components/NoteEditorDialog";
 import { TagPickerDialog } from "./components/TagPickerDialog";
-import { TagToColumnDialog } from "./components/TagToColumnDialog";
-import { HighlightRulesDialog } from "./components/HighlightRulesDialog";
 import { Close } from "./components/Icons";
-import { JoinDialog } from "./components/JoinDialog";
-import { JsonExportDialog } from "./components/JsonExportDialog";
-import { JsonImportDialog } from "./components/JsonImportDialog";
-import { ColumnarExportDialog } from "./components/ColumnarExportDialog";
-import { ParquetInspectDialog } from "./components/ParquetInspectDialog";
-import { ExcelExportDialog } from "./components/ExcelExportDialog";
-import { ExcelOpenDialog } from "./components/ExcelOpenDialog";
-import { ProfilesDialog } from "./components/ProfilesDialog";
 import { ProfileSuggestionBar } from "./components/ProfileSuggestionBar";
 import { OpenModeDialog } from "./components/OpenModeDialog";
-import { OutlierDialog } from "./components/OutlierDialog";
 import { ProjectBar } from "./components/ProjectBar";
 import { ProjectCloseDialog } from "./components/ProjectCloseDialog";
 import { ProjectOpenDialog } from "./components/ProjectOpenDialog";
 import { QuitDialog } from "./components/QuitDialog";
-import { RecipeDialog } from "./components/RecipeDialog";
-import { RecoveryDialog } from "./components/RecoveryDialog";
 import { ReopenDialog } from "./components/ReopenDialog";
-import { RepairDialog } from "./components/RepairDialog";
-import { ReshapeDialog } from "./components/ReshapeDialog";
-import { SchemaDialog } from "./components/SchemaDialog";
-import { DictionaryDialog } from "./components/DictionaryDialog";
-import { SamplingDialog } from "./components/SamplingDialog";
-import { SemanticDialog } from "./components/SemanticDialog";
-import { ShortcutsDialog } from "./components/ShortcutsDialog";
-import { SortDialog } from "./components/SortDialog";
 import { SourceBar } from "./components/SourceBar";
 import { StatusBar } from "./components/StatusBar";
-import { SummaryPanel } from "./components/SummaryPanel";
 import { Tabs } from "./components/Tabs";
+import { ToolDialog } from "./components/ToolDialog";
+import { LoadBoundary } from "./components/LoadBoundary";
 import { Toolbar } from "./components/Toolbar";
-import { TransformDialog } from "./components/TransformDialog";
-import { registry } from "./lib/commands";
-import { registerAppCommands } from "./lib/commandDefs";
+import { registerAppCommands, shortcutCommand } from "./lib/commandDefs";
 import { onFollowEvents } from "./lib/follow";
 import { onJobFinished, onJobProgress } from "./lib/jobs";
-import { bindingFromEvent, effectiveBindings } from "./lib/shortcuts";
 import * as api from "./lib/tauri";
 import { checkForUpdates } from "./lib/updater";
-import { useActiveMeta, useStore } from "./store/useStore";
+import { hasOpenEditor, hasUnsavedChanges, useActiveMeta, useStore } from "./store/useStore";
+
+const Grid = memo(lazy(async () => ({ default: (await import("./components/Grid")).Grid })));
+
+const JsonImportDialog = lazy(async () => ({
+  default: (await import("./components/JsonImportDialog")).JsonImportDialog,
+}));
+const ParquetInspectDialog = lazy(async () => ({
+  default: (await import("./components/ParquetInspectDialog")).ParquetInspectDialog,
+}));
+const ExcelOpenDialog = lazy(async () => ({
+  default: (await import("./components/ExcelOpenDialog")).ExcelOpenDialog,
+}));
+const DatabaseDialog = lazy(async () => ({
+  default: (await import("./components/DatabaseDialog")).DatabaseDialog,
+}));
+const SqlWorkspaceDialog = lazy(async () => ({
+  default: (await import("./components/SqlWorkspaceDialog")).SqlWorkspaceDialog,
+}));
+const DbExportDialog = lazy(async () => ({
+  default: (await import("./components/DbExportDialog")).DbExportDialog,
+}));
+const DiagnosticsPanel = lazy(async () => ({
+  default: (await import("./components/DiagnosticsPanel")).DiagnosticsPanel,
+}));
+const ChangesPanel = lazy(async () => ({
+  default: (await import("./components/ChangesPanel")).ChangesPanel,
+}));
+const AnnotationsPanel = lazy(async () => ({
+  default: (await import("./components/AnnotationsPanel")).AnnotationsPanel,
+}));
 
 registerAppCommands();
 
@@ -91,8 +77,6 @@ export default function App() {
   const error = useStore((s) => s.error);
   const setError = useStore((s) => s.setError);
 
-  const activeModal = useStore((s) => s.activeModal);
-  const setModal = useStore((s) => s.setModal);
   const jsonImportPath = useStore((s) => s.jsonImport?.path ?? null);
   const columnarOpenPath = useStore((s) => s.columnarOpen?.path ?? null);
   const excelImportPath = useStore((s) => s.excelImport?.path ?? null);
@@ -111,78 +95,101 @@ export default function App() {
   }, []);
 
   // Initialise persisted state (recent files, theme) once.
-  useEffect(() => {
-    useStore.getState().init();
-  }, []);
+  useEffect(() => useStore.getState().init(), []);
 
   // Check for a newer release once at launch (no-op in dev).
   useEffect(() => {
     void checkForUpdates();
   }, []);
 
-  // Route background-job progress/completion events into the store.
+  // Tauri registers listeners asynchronously. StrictMode can unmount the app
+  // before those promises resolve, so release late registrations too.
   useEffect(() => {
-    let unProgress: UnlistenFn | undefined;
-    let unFinished: UnlistenFn | undefined;
-    void onJobProgress((p) => useStore.getState().handleJobProgress(p))
-      .then((fn) => {
-        unProgress = fn;
-      })
-      .catch(() => undefined);
-    void onJobFinished(
-      (f) =>
-        // After the job settles (it may add a tab), resume a queued project open
-        // (F37) that paused on this deferred source; `advanceProjectOpen` is a
-        // no-op unless an open is pending and nothing is still deferred.
-        void useStore
-          .getState()
-          .handleJobFinished(f)
-          .finally(() => useStore.getState().advanceProjectOpen()),
-    )
-      .then((fn) => {
-        unFinished = fn;
-      })
-      .catch(() => undefined);
-    return () => {
-      unProgress?.();
-      unFinished?.();
-    };
-  }, []);
+    let disposed = false;
+    const cleanups: UnlistenFn[] = [];
+    const report = (error: unknown) => useStore.getState().setError(String(error));
+    const track = (registration: Promise<UnlistenFn | UnlistenFn[]>) =>
+      registration
+        .then((result) => {
+          const fns = Array.isArray(result) ? result : [result];
+          if (disposed) fns.forEach((fn) => fn());
+          else cleanups.push(...fns);
+        })
+        .catch(report);
 
-  // Route follow-mode watcher events (F19) into the store.
-  useEffect(() => {
-    let unlistens: UnlistenFn[] = [];
-    void onFollowEvents(
-      (update) => useStore.getState().handleFollowUpdate(update),
-      (alert) => useStore.getState().handleFollowAlert(alert),
-    )
-      .then((fns) => {
-        unlistens = fns;
-      })
-      .catch(() => undefined);
-    return () => {
-      for (const fn of unlistens) fn();
-    };
-  }, []);
+    void track(onJobProgress((p) => useStore.getState().handleJobProgress(p)));
+    const jobsReady = track(
+      onJobFinished(
+        (f) =>
+          void useStore
+            .getState()
+            .handleJobFinished(f)
+            .finally(() => useStore.getState().advanceProjectOpen()),
+      ),
+    );
+    void track(
+      onFollowEvents(
+        (update) => useStore.getState().handleFollowUpdate(update),
+        (alert) => useStore.getState().handleFollowAlert(alert),
+      ),
+    );
 
-  // Intercept the window close: with unsaved edits, quitting must go through
-  // Save all / Discard all / Cancel (the QuitDialog destroys the window).
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
-    void getCurrentWindow()
-      .onCloseRequested((event) => {
+    void track(
+      getCurrentWindow().onCloseRequested(async (event) => {
+        // These editors keep drafts outside the document until committed.
+        const pending = useStore.getState().pendingCellEdits();
+        if (pending && !(await pending)) {
+          event.preventDefault();
+          return;
+        }
         const s = useStore.getState();
-        if (s.tabs.some((t) => t.dirty) || s.isProjectDirty()) {
+        if (s.saving) {
+          event.preventDefault();
+          s.setError("Wait for the save to finish before closing the window.");
+          return;
+        }
+        if (hasOpenEditor(s) || s.pendingCellEdits()) {
+          event.preventDefault();
+          s.setError("Finish the open edit or cancel it before closing the window.");
+          return;
+        }
+        if (s.tabs.some((tab) => hasUnsavedChanges(s, tab)) || s.isProjectDirty()) {
           event.preventDefault();
           s.setQuitPromptOpen(true);
         }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => undefined);
-    return () => unlisten?.();
-  }, []);
+      }),
+    );
+
+    // Subscribe before draining. Cold starts and subsequent launches both
+    // enqueue in Rust, so files cannot fall into the gap or be opened twice.
+    let opening = Promise.resolve();
+    const drain = () => {
+      opening = opening
+        .then(async () => {
+          if (!disposed) await openPaths(await api.takePendingFiles());
+        })
+        .catch(report);
+    };
+    const filesReady = track(listen("open-files", drain));
+    void Promise.all([jobsReady, filesReady]).then(drain);
+
+    // The Windows webview intercepts HTML5 drops before we get file paths.
+    void track(
+      getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragOver(true);
+        } else {
+          setDragOver(false);
+          if (payload.type === "drop") void openPaths(payload.paths);
+        }
+      }),
+    );
+
+    return () => {
+      disposed = true;
+      cleanups.forEach((fn) => fn());
+    };
+  }, [openPaths]);
 
   // Detect files modified outside CEESVEE whenever the window regains focus.
   useEffect(() => {
@@ -190,50 +197,6 @@ export default function App() {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, []);
-
-  // Open files passed via "Open with CEESVEE": at launch (cold start, drained
-  // from the backend) and while running (warm start, forwarded by the
-  // single-instance plugin / macOS).
-  useEffect(() => {
-    void api
-      .takePendingFiles()
-      .then(openPaths)
-      .catch(() => undefined);
-
-    let unlisten: UnlistenFn | undefined;
-    void listen<string[]>("open-files", (event) => void openPaths(event.payload))
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => undefined);
-
-    return () => unlisten?.();
-  }, [openPaths]);
-
-  // Drag a file from the OS onto the window to open it. We must use Tauri's
-  // webview drag-drop event: on Windows the OS webview intercepts file drops,
-  // so an HTML5 ondrop handler never fires with usable absolute paths.
-  useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
-    void getCurrentWebview()
-      .onDragDropEvent((event) => {
-        const payload = event.payload;
-        if (payload.type === "enter" || payload.type === "over") {
-          setDragOver(true);
-        } else if (payload.type === "leave") {
-          setDragOver(false);
-        } else if (payload.type === "drop") {
-          setDragOver(false);
-          void openPaths(payload.paths);
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => undefined);
-
-    return () => unlisten?.();
-  }, [openPaths]);
 
   // Track effective dark mode for the grid theme.
   useEffect(() => {
@@ -257,36 +220,21 @@ export default function App() {
   // the grid would otherwise swallow (F2) reach the registry first; the
   // editable-target guard keeps typing in inputs unaffected.
   useEffect(() => {
-    const isEditableTarget = (e: KeyboardEvent) => {
+    const onKey = (e: KeyboardEvent) => {
+      // Dialogs and Glide's inline editor handle their own shortcuts.
+      if (document.querySelector('[aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
-      return (
-        !!target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
-      );
-    };
-    const runCommand = (e: KeyboardEvent, commandId: string): boolean => {
-      const command = registry.byId(commandId);
-      if (!command) return false;
-      if (isEditableTarget(e) && !command.allowInEditable) return true; // handled: ignore
-      if (command.unavailableReason?.()) return true; // bound but not runnable now
+      if (target instanceof Element && target.closest("#portal")) return;
+      const command = shortcutCommand(e);
+      if (!command || command.unavailableReason?.()) return;
+      if (
+        !command.allowInEditable &&
+        (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable)
+      )
+        return;
       e.preventDefault();
       e.stopPropagation();
       command.run();
-      return true;
-    };
-    const onKey = (e: KeyboardEvent) => {
-      const binding = bindingFromEvent(e);
-      if (!binding) return;
-      const overrides = useStore.getState().settings?.shortcutOverrides;
-      const bindings = effectiveBindings(registry.defaultBindings(), overrides);
-      // Primary (rebindable) chords first…
-      for (const [commandId, bound] of bindings) {
-        if (bound === binding && runCommand(e, commandId)) return;
-      }
-      // …then fixed aliases (e.g. mod+enter for the cell editor).
-      for (const command of registry.staticCommands()) {
-        if (command.extraShortcuts?.includes(binding) && runCommand(e, command.id)) return;
-      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -305,7 +253,13 @@ export default function App() {
 
       <main className="relative flex min-h-0 flex-1">
         <div className="relative min-w-0 flex-1">
-          {meta ? <Grid meta={meta} dataVersion={dataVersion} dark={dark} /> : <EmptyState />}
+          {meta ? (
+            <LoadBoundary documentId={meta.id}>
+              <Grid meta={meta} dataVersion={dataVersion} dark={dark} />
+            </LoadBoundary>
+          ) : (
+            <EmptyState />
+          )}
           {dragOver && (
             <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center bg-violet-500/10 backdrop-blur-[1px]">
               <div className="rounded-xl border-2 border-dashed border-violet-400 bg-white/85 px-6 py-4 text-sm font-medium text-violet-700 shadow-lg dark:bg-zinc-900/85 dark:text-violet-300">
@@ -314,9 +268,21 @@ export default function App() {
             </div>
           )}
         </div>
-        {diagnosticsOpen && meta && <DiagnosticsPanel />}
-        {changesOpen && meta && <ChangesPanel />}
-        {annotationsPanelOpen && meta && <AnnotationsPanel />}
+        {diagnosticsOpen && meta && (
+          <LoadBoundary documentId={meta.id}>
+            <DiagnosticsPanel />
+          </LoadBoundary>
+        )}
+        {changesOpen && meta && (
+          <LoadBoundary documentId={meta.id}>
+            <ChangesPanel />
+          </LoadBoundary>
+        )}
+        {annotationsPanelOpen && meta && (
+          <LoadBoundary documentId={meta.id}>
+            <AnnotationsPanel />
+          </LoadBoundary>
+        )}
         {meta && <ColumnExplorerPanel />}
         {meta && <FacetsPanel />}
         {meta && <FormView />}
@@ -324,56 +290,37 @@ export default function App() {
 
       <StatusBar />
 
-      {activeModal === "sort" && <SortDialog onClose={() => setModal(null)} />}
-      {activeModal === "export" && <ExportDialog onClose={() => setModal(null)} />}
-      {activeModal === "summaries" && <SummaryPanel onClose={() => setModal(null)} />}
-      {activeModal === "filter" && <FilterDialog onClose={() => setModal(null)} />}
-      {activeModal === "profiles" && <ProfilesDialog onClose={() => setModal(null)} />}
-      {activeModal === "transform" && <TransformDialog onClose={() => setModal(null)} />}
-      {activeModal === "dedup" && (
-        <DedupDialog
-          onClose={() => setModal(null)}
-          onExportDuplicates={() => {
-            // The duplicate filter has been applied; export the visible rows.
-            setModal("export");
-          }}
-        />
+      <ToolDialog />
+      {jsonImportPath && (
+        <LoadBoundary onClose={() => void useStore.getState().dismissJsonImport()}>
+          <JsonImportDialog key={jsonImportPath} />
+        </LoadBoundary>
       )}
-      {activeModal === "compare" && <CompareDialog onClose={() => setModal(null)} />}
-      {activeModal === "shortcuts" && <ShortcutsDialog onClose={() => setModal(null)} />}
-      {activeModal === "copyAs" && <CopyAsDialog onClose={() => setModal(null)} />}
-      {activeModal === "cluster" && <ClusterDialog onClose={() => setModal(null)} />}
-      {activeModal === "semantic" && <SemanticDialog onClose={() => setModal(null)} />}
-      {activeModal === "schema" && <SchemaDialog onClose={() => setModal(null)} />}
-      {activeModal === "dictionary" && <DictionaryDialog onClose={() => setModal(null)} />}
-      {activeModal === "crossval" && <CrossValDialog onClose={() => setModal(null)} />}
-      {activeModal === "repair" && <RepairDialog onClose={() => setModal(null)} />}
-      {activeModal === "outlier" && <OutlierDialog onClose={() => setModal(null)} />}
-      {activeModal === "append" && <AppendDialog onClose={() => setModal(null)} />}
-      {activeModal === "join" && <JoinDialog onClose={() => setModal(null)} />}
-      {activeModal === "groupBy" && <GroupByDialog onClose={() => setModal(null)} />}
-      {activeModal === "sampling" && <SamplingDialog onClose={() => setModal(null)} />}
-      {activeModal === "tagToColumn" && <TagToColumnDialog />}
-      {activeModal === "annotationExport" && (
-        <AnnotationExportDialog onClose={() => setModal(null)} />
+      {columnarOpenPath && (
+        <LoadBoundary onClose={() => void useStore.getState().dismissColumnarInspect()}>
+          <ParquetInspectDialog key={columnarOpenPath} />
+        </LoadBoundary>
       )}
-      {activeModal === "reshape" && <ReshapeDialog onClose={() => setModal(null)} />}
-      {activeModal === "recipes" && <RecipeDialog onClose={() => setModal(null)} />}
-      {activeModal === "pii" && <PiiDialog onClose={() => setModal(null)} />}
-      {activeModal === "recovery" && <RecoveryDialog onClose={() => setModal(null)} />}
-      {activeModal === "dialect" && <DialectDialog onClose={() => setModal(null)} />}
-      {activeModal === "views" && <ViewsDialog onClose={() => setModal(null)} />}
-      {activeModal === "highlight" && <HighlightRulesDialog onClose={() => setModal(null)} />}
-      {activeModal === "pasteSpecial" && <PasteSpecialDialog onClose={() => setModal(null)} />}
-      {activeModal === "jsonExport" && <JsonExportDialog onClose={() => setModal(null)} />}
-      {activeModal === "columnarExport" && <ColumnarExportDialog onClose={() => setModal(null)} />}
-      {jsonImportPath && <JsonImportDialog key={jsonImportPath} />}
-      {columnarOpenPath && <ParquetInspectDialog key={columnarOpenPath} />}
-      {activeModal === "excelExport" && <ExcelExportDialog onClose={() => setModal(null)} />}
-      {excelImportPath && <ExcelOpenDialog key={excelImportPath} />}
-      {dbBrowserOpen && <DatabaseDialog />}
-      {sqlWorkspaceOpen && <SqlWorkspaceDialog />}
-      {dbExportOpen && <DbExportDialog />}
+      {excelImportPath && (
+        <LoadBoundary onClose={() => void useStore.getState().dismissExcelImport()}>
+          <ExcelOpenDialog key={excelImportPath} />
+        </LoadBoundary>
+      )}
+      {dbBrowserOpen && (
+        <LoadBoundary onClose={() => void useStore.getState().closeDatabaseDialog()}>
+          <DatabaseDialog />
+        </LoadBoundary>
+      )}
+      {sqlWorkspaceOpen && (
+        <LoadBoundary onClose={() => void useStore.getState().closeSqlWorkspace()}>
+          <SqlWorkspaceDialog />
+        </LoadBoundary>
+      )}
+      {dbExportOpen && (
+        <LoadBoundary onClose={() => void useStore.getState().closeDbExport()}>
+          <DbExportDialog />
+        </LoadBoundary>
+      )}
       <CommandPalette />
       <CellEditorDialog />
       <NoteEditorDialog />

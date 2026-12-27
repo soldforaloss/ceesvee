@@ -44,6 +44,10 @@ impl AppState {
         self.docs.get(&id).cloned().ok_or(AppError::DocNotFound(id))
     }
 
+    pub fn documents(&self) -> Vec<SharedDocument> {
+        self.docs.values().cloned().collect()
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         self.docs.remove(&id).is_some()
     }

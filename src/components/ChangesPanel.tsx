@@ -1,3 +1,4 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { useEffect, useState } from "react";
@@ -5,7 +6,7 @@ import { useEffect, useState } from "react";
 import { changeKindLabel, changeReportJson, changeTime } from "../lib/changes";
 import * as api from "../lib/tauri";
 import { useActiveMeta, useStore } from "../store/useStore";
-import type { ChangeSummary } from "../types";
+import type { DocumentMeta } from "../types";
 import { Close } from "./Icons";
 
 /**
@@ -18,44 +19,44 @@ import { Close } from "./Icons";
 export function ChangesPanel() {
   const meta = useActiveMeta();
   const setOpen = useStore((s) => s.setChangesOpen);
-  const refresh = useStore((s) => s.refreshActiveDoc);
+  const applyUpdate = useStore((s) => s.applyDocumentUpdate);
   const jumpToCell = useStore((s) => s.jumpToCell);
 
-  const [changes, setChanges] = useState<ChangeSummary[]>([]);
-  const [savedInRedo, setSavedInRedo] = useState(false);
+  const [report, setReport] = useState<Awaited<ReturnType<typeof api.getChanges>> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const [revertColumn, setRevertColumn] = useState(0);
 
   const docId = meta?.id;
   const revision = meta?.revision;
+  const dirty = meta?.dirty; // Saving moves the history marker without bumping the revision.
   useEffect(() => {
+    // A revert must never use another tab's operation ID, even if loading fails.
+    setReport(null);
+    setError(null);
     if (docId == null) return;
     let cancelled = false;
     api
       .getChanges(docId)
-      .then((report) => {
-        if (cancelled) return;
-        setChanges(report.changes);
-        setSavedInRedo(report.savedInRedo);
-      })
+      .then((result) => !cancelled && setReport(result))
       .catch((e) => !cancelled && setError(String(e)));
     return () => {
       cancelled = true;
     };
-  }, [docId, revision]);
+  }, [docId, revision, dirty]);
 
   if (!meta) return null;
+  const changes = report?.changes ?? [];
   const headers = meta.headers.map((h, i) => h || `Column ${i + 1}`);
 
-  const act = async (call: () => Promise<unknown>) => {
+  const act = async (call: () => Promise<DocumentMeta>) => {
     setWorking(true);
     setError(null);
     try {
-      await call();
-      await refresh();
+      applyUpdate(meta, await call());
     } catch (e) {
-      setError(String(e));
+      if (useStore.getState().activeId === meta.id) setError(String(e));
+      else useStore.getState().setError(String(e));
     } finally {
       setWorking(false);
     }
@@ -78,7 +79,7 @@ export function ChangesPanel() {
         <span className="text-xs text-zinc-400">{changes.length}</span>
         <span className="flex-1" />
         <button
-          onClick={() => void exportReport()}
+          onClick={() => void exportReport().catch((e) => setError(String(e)))}
           disabled={changes.length === 0}
           title="Export a JSON change report"
           className="rounded px-1.5 py-0.5 text-xs text-zinc-500 hover:bg-zinc-100 disabled:opacity-40 dark:hover:bg-zinc-800"
@@ -96,13 +97,12 @@ export function ChangesPanel() {
       {error && <p className="px-3 py-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
 
       <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2">
-        {changes.length === 0 && savedInRedo && (
+        {changes.length === 0 && report?.savedInRedo && (
           <p className="rounded bg-amber-50 px-2 py-2 text-center text-xs text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
-            You undid past the last save — the saved state is ahead of the current history. Redo
-            returns to it; a new edit will branch away from it permanently.
+            You undid past the last save. Use Redo to return to the saved version.
           </p>
         )}
-        {changes.length === 0 && !savedInRedo && (
+        {changes.length === 0 && report && !report.savedInRedo && (
           <p className="py-6 text-center text-xs text-zinc-400">
             No unsaved changes — the document matches its last save.
           </p>
@@ -154,7 +154,7 @@ export function ChangesPanel() {
                     </span>
                     <button
                       onClick={() =>
-                        navigator.clipboard.writeText(`${cell.old}\t${cell.new}`).catch(() => {})
+                        void writeText(`${cell.old}\t${cell.new}`).catch((e) => setError(String(e)))
                       }
                       title="Copy before/after"
                       className="text-zinc-400 hover:text-violet-500"

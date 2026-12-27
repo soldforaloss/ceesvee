@@ -252,15 +252,21 @@ fn match_key_part(spec: &CompareSpec, value: &str) -> String {
     }
     if spec.numeric_equal {
         if let Some(n) = analyze::as_number(value) {
+            // Signed zeros are equal under cells_equal.
+            let n = if n == 0.0 { 0.0 } else { n };
             return format!("\u{1}n{n}");
         }
     }
     if spec.date_equal {
         if let Some(d) = analyze::parse_date(value) {
-            return format!("\u{1}d{}", d.format("%Y-%m-%dT%H:%M:%S"));
+            return format!("\u{1}d{}", d.format("%Y-%m-%dT%H:%M:%S%.f"));
         }
     }
-    normalize(spec, value)
+    let mut text = normalize(spec, value);
+    if text.starts_with('\u{1}') {
+        text.insert(0, '\u{1}');
+    }
+    text
 }
 
 /// The matching key for a row (see [`match_key_part`]).
@@ -799,6 +805,24 @@ mod tests {
         let strict = compare(&left, &right, &keyed_spec(vec![0]), &strict_ctx).unwrap();
         assert_eq!(strict.summary.removed, 2);
         assert_eq!(strict.summary.added, 2);
+    }
+
+    #[test]
+    fn keyed_equivalence_respects_subseconds_signed_zero_and_literal_prefixes() {
+        let left = doc(
+            1,
+            "id\n2024-01-02 03:04:05.125\n2024-01-02 03:04:05.250\n-0\n\u{1}n1\n1",
+        );
+        let right = doc(
+            2,
+            "id\n2024-01-02T03:04:05.250Z\n2024-01-02T03:04:05.125Z\n0\n1\n\u{1}n1",
+        );
+        let mut spec = keyed_spec(vec![0]);
+        spec.numeric_equal = true;
+        spec.date_equal = true;
+        let (_reg, ctx) = ctx();
+        let result = compare(&left, &right, &spec, &ctx).unwrap();
+        assert_eq!(result.summary.unchanged, 5, "{:?}", statuses(&result));
     }
 
     #[test]

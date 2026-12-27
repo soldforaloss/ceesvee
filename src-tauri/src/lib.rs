@@ -137,6 +137,7 @@ pub mod tabular;
 mod transform;
 mod util;
 
+use std::path::Path;
 use std::sync::Mutex;
 
 use crate::compare::CompareCache;
@@ -149,17 +150,83 @@ use crate::state::{AppState, PendingFiles};
 /// Extract file paths from a process argument list, skipping the executable and
 /// any flags, and keeping only arguments that point at an existing file. This is
 /// how "Open with CEESVEE" hands us the file on Windows and Linux.
-fn files_from_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+fn files_from_args(args: impl IntoIterator<Item = String>, cwd: &Path) -> Vec<String> {
     args.into_iter()
         .skip(1)
         .filter(|arg| !arg.starts_with('-'))
-        .filter(|arg| std::path::Path::new(arg).is_file())
+        .filter_map(|arg| {
+            // The single-instance callback runs in the first process, whose
+            // working directory can differ from the one that opened the file.
+            let path = if arg.starts_with("file://") {
+                tauri::Url::parse(&arg).ok()?.to_file_path().ok()?
+            } else {
+                cwd.join(arg)
+            };
+            if !path.is_absolute() || !path.is_file() {
+                return None;
+            }
+            path.into_os_string().into_string().ok()
+        })
         .collect()
+}
+
+/// AppRun changes into the bundle's usr/ before starting the binary. Restore
+/// the launch directory before single-instance registration: a second launch
+/// sends its process cwd to the first window along with the original argv.
+#[cfg(target_os = "linux")]
+fn appimage_launch_dir(
+    cwd: &Path,
+    appdir: &Path,
+    original: Option<&Path>,
+    pwd: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    if !appdir.is_absolute() || cwd != appdir.join("usr") {
+        return None;
+    }
+    [original, pwd]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.is_absolute() && dir.is_dir() && !dir.starts_with(appdir))
+        .map(Path::to_owned)
+}
+
+/// The queue is the source of truth even during webview initialization.
+/// A notification can be missed before the listener attaches, or coalesced.
+#[cfg(desktop)]
+fn queue_files(app: &tauri::AppHandle, files: Vec<String>) {
+    use tauri::{Emitter, Manager};
+    if files.is_empty() {
+        return;
+    }
+    app.state::<PendingFiles>()
+        .0
+        .lock()
+        .expect("file queue poisoned")
+        .extend(files);
+    let _ = app.emit("open-files", ());
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let initial_files = files_from_args(std::env::args());
+    #[cfg(target_os = "linux")]
+    let bundle_dir = std::env::var_os("APPDIR").and_then(|appdir| {
+        let cwd = std::env::current_dir().ok()?;
+        let launch = appimage_launch_dir(
+            &cwd,
+            Path::new(&appdir),
+            std::env::var_os("OWD").as_deref().map(Path::new),
+            std::env::var_os("PWD").as_deref().map(Path::new),
+        )?;
+        if let Err(error) = std::env::set_current_dir(&launch) {
+            eprintln!("Could not restore the AppImage launch directory: {error}");
+            return None;
+        }
+        Some(cwd)
+    });
+    let initial_files = files_from_args(
+        std::env::args_os().map(|arg| arg.into_string().unwrap_or_default()),
+        &std::env::current_dir().unwrap_or_default(),
+    );
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default();
@@ -169,12 +236,9 @@ pub fn run() {
     // forward the file to the window that's already open.
     #[cfg(desktop)]
     {
-        use tauri::{Emitter, Manager};
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let files = files_from_args(argv);
-            if !files.is_empty() {
-                let _ = app.emit("open-files", files);
-            }
+        use tauri::Manager;
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            queue_files(app, files_from_args(argv, Path::new(&cwd)));
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -182,7 +246,7 @@ pub fn run() {
         }));
     }
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -260,9 +324,11 @@ pub fn run() {
             commands::get_rows,
             commands::get_cell,
             commands::selection_stats,
+            commands::column_kinds,
             commands::column_summaries,
             commands::set_cell,
             commands::set_cells,
+            commands::fill_pattern,
             commands::fetch_record,
             commands::validate_record_draft,
             commands::get_record_issues,
@@ -455,27 +521,74 @@ pub fn run() {
             sql_workspace::sql_history_clear,
         ])
         .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(|_app, _event| {
-            // macOS delivers "Open with" via an application event, not argv.
-            #[cfg(target_os = "macos")]
-            {
-                use tauri::{Emitter, Manager};
-                if let tauri::RunEvent::Opened { urls } = _event {
-                    let files: Vec<String> = urls
-                        .iter()
-                        .filter_map(|u| u.to_file_path().ok())
-                        .map(|p| p.to_string_lossy().to_string())
-                        .collect();
-                    if !files.is_empty() {
-                        if let Some(state) = _app.try_state::<PendingFiles>() {
-                            if let Ok(mut pending) = state.0.lock() {
-                                pending.extend(files.clone());
-                            }
-                        }
-                        let _ = _app.emit("open-files", files);
-                    }
-                }
+        .expect("error while building tauri application");
+
+    // Single-instance forwarding has finished. The bundled WebKit uses
+    // relative paths to find its network and web subprocesses at window
+    // creation, so AppRun's working directory is required from here on.
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = bundle_dir {
+        std::env::set_current_dir(dir).expect("cannot access the AppImage runtime directory");
+    }
+    app.run(|_app, _event| {
+        // macOS delivers "Open with" via an application event, not argv.
+        #[cfg(target_os = "macos")]
+        {
+            if let tauri::RunEvent::Opened { urls } = _event {
+                let files: Vec<String> = urls
+                    .iter()
+                    .filter_map(|u| u.to_file_path().ok())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                queue_files(_app, files);
             }
-        });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_recovers_only_the_original_launch_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let appdir = root.path().join("squashfs-root");
+        let cwd = appdir.join("usr");
+        let launch = root.path().join("work files");
+        let missing = root.path().join("missing");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir(&launch).unwrap();
+        let resolve = |original, pwd| appimage_launch_dir(&cwd, &appdir, original, pwd);
+        assert_eq!(
+            resolve(Some(&launch), Some(root.path())),
+            Some(launch.clone())
+        );
+        assert_eq!(resolve(None, Some(&launch)), Some(launch.clone()));
+        assert_eq!(resolve(Some(&missing), Some(&launch)), Some(launch.clone()));
+        assert_eq!(resolve(Some(Path::new(".")), Some(&cwd)), None);
+        assert_eq!(
+            appimage_launch_dir(root.path(), &appdir, None, Some(&launch)),
+            None
+        );
+    }
+
+    #[test]
+    fn file_arguments_resolve_in_the_launching_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("some data.tsv");
+        std::fs::write(&path, "a\tb").unwrap();
+        let uri = tauri::Url::from_file_path(&path).unwrap();
+        let args = [
+            "ceesvee",
+            "--flag",
+            "missing",
+            ".",
+            "some data.tsv",
+            uri.as_str(),
+        ];
+        let files = files_from_args(args.into_iter().map(String::from), dir.path());
+        assert_eq!(files, vec![path.to_str().unwrap(); 2]);
+    }
 }

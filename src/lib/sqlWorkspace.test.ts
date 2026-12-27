@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   allParamsValid,
@@ -102,6 +102,8 @@ describe("validateParamValue", () => {
     // splices it into the statement, so the editor must not reject it.
     expect(validateParamValue(p("text", "'; DROP TABLE users; --"))).toBeNull();
     expect(validateParamValue(p("text", ""))).toBeNull();
+    expect(validateParamValue(p("text", null))).toBe("value required");
+    expect(validateParamValue({ name: "x", type: "text" })).toBe("value required");
   });
 
   it("validates integers (i64 range) and rejects non-integers", () => {
@@ -115,6 +117,20 @@ describe("validateParamValue", () => {
     expect(validateParamValue(p("integer", "99999999999999999999"))).not.toBeNull();
   });
 
+  it("compares signed i64 limits exactly, even without BigInt", () => {
+    vi.stubGlobal("BigInt", undefined);
+    try {
+      for (const value of ["+0009223372036854775807", "-9223372036854775808", "-000", "0"]) {
+        expect(validateParamValue(p("integer", value))).toBeNull();
+      }
+      for (const value of ["9223372036854775808", "-009223372036854775809", "-", "+", "--1"]) {
+        expect(validateParamValue(p("integer", value))).not.toBeNull();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("validates decimals strictly (no exponent, both sides present)", () => {
     expect(isStrictDecimal("1.5")).toBe(true);
     expect(isStrictDecimal("-30")).toBe(true);
@@ -123,12 +139,16 @@ describe("validateParamValue", () => {
     expect(isStrictDecimal("1e3")).toBe(false);
     expect(validateParamValue(p("decimal", "1.25"))).toBeNull();
     expect(validateParamValue(p("decimal", "1.2.3"))).not.toBeNull();
+    expect(validateParamValue(p("decimal", "9".repeat(400)))).not.toBeNull();
   });
 
   it("validates floats (finite) and rejects Infinity/NaN/blank", () => {
     expect(validateParamValue(p("float", "1.5e3"))).toBeNull();
     expect(validateParamValue(p("float", "Infinity"))).not.toBeNull();
     expect(validateParamValue(p("float", "abc"))).not.toBeNull();
+    for (const value of ["0x10", "0o17", "0B11"]) {
+      expect(validateParamValue(p("float", value))).not.toBeNull();
+    }
   });
 
   it("validates booleans (true/false/1/0, case-insensitive)", () => {
@@ -143,6 +163,9 @@ describe("validateParamValue", () => {
     expect(validateParamValue(p("date", "2023-02-29"))).not.toBeNull();
     expect(validateParamValue(p("date", "2024-13-01"))).not.toBeNull();
     expect(validateParamValue(p("date", "2024/01/01"))).not.toBeNull();
+    expect(validateParamValue(p("date", "0079-10-01"))).toBeNull();
+    expect(validateParamValue(p("date", "0000-02-29"))).toBeNull();
+    expect(validateParamValue(p("date", "0001-02-29"))).not.toBeNull();
   });
 
   it("validates ISO datetimes in the accepted shapes", () => {
@@ -151,6 +174,10 @@ describe("validateParamValue", () => {
     expect(validateParamValue(p("datetime", "2024-01-02T03:04:05Z"))).toBeNull();
     expect(validateParamValue(p("datetime", "2024-01-02"))).not.toBeNull();
     expect(validateParamValue(p("datetime", "2024-01-02T99:00:00"))).not.toBeNull();
+    expect(validateParamValue(p("datetime", "2024-01-02T03:04:05-23:59"))).toBeNull();
+    for (const zone of ["+24:00", "-02:60", "+0200"]) {
+      expect(validateParamValue(p("datetime", `2024-01-02T03:04:05${zone}`))).not.toBeNull();
+    }
   });
 
   it("treats null-typed params as always valid regardless of value", () => {

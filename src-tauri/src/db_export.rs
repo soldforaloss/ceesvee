@@ -107,8 +107,7 @@ pub struct DbExportSpec {
     /// "abort" (default) | "skip" | "replace".
     #[serde(default = "default_policy")]
     pub conflict_policy: String,
-    /// Must be `true` for `replace` mode — the API-level record that the
-    /// user explicitly confirmed dropping the existing table.
+    /// Required before replace mode can drop an existing table.
     #[serde(default)]
     pub confirm_replace: bool,
 }
@@ -246,14 +245,14 @@ impl ConflictPolicy {
         }
     }
 
-    /// The INSERT conflict clause implementing the policy. `abort` and `skip`
-    /// both issue a PLAIN insert: `skip` classifies each constraint violation
+    /// Explicitly override table-level ON CONFLICT defaults, which may
+    /// otherwise replace or ignore rows. Skip classifies each violation
     /// by extended code at execution time (see [`is_uniqueness_conflict`]) so
     /// it can swallow ONLY primary-key/unique conflicts, where `OR IGNORE`
     /// would silently drop `NOT NULL`/`CHECK`/`FOREIGN KEY` violations too.
     fn verb(self) -> &'static str {
         match self {
-            ConflictPolicy::Abort | ConflictPolicy::Skip => "",
+            ConflictPolicy::Abort | ConflictPolicy::Skip => "OR ABORT ",
             ConflictPolicy::Replace => "OR REPLACE ",
         }
     }
@@ -377,21 +376,6 @@ fn validate_table_name(table: &str) -> AppResult<&str> {
     Ok(trimmed)
 }
 
-/// First name based on `base` that is not already used, comparing the way
-/// SQLite compares identifiers (ASCII case-insensitively).
-fn unique_name_ci(used: &[String], base: &str) -> String {
-    if !used.iter().any(|u| u.eq_ignore_ascii_case(base)) {
-        return base.to_string();
-    }
-    for i in 2.. {
-        let candidate = format!("{base} ({i})");
-        if !used.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
-            return candidate;
-        }
-    }
-    unreachable!("the loop above always returns");
-}
-
 /// The validation schema for one column: declared F31 settings (locale,
 /// null tokens) preserved, logical type forced to the SQL target's.
 fn conversion_schema(
@@ -465,7 +449,7 @@ fn base_plan(doc: &Document, spec: &DbExportSpec) -> AppResult<Vec<ColumnPlan>> 
                 } else {
                     base.to_string()
                 };
-                unique_name_ci(&used, &base)
+                safe_query::unique_column_name(&used, &base)
             }
         };
         used.push(sql_name.clone());
@@ -743,7 +727,7 @@ pub(crate) fn build_preview(doc: &Document, spec: &DbExportSpec) -> AppResult<Db
     let mut blocking: Vec<String> = Vec::new();
     let mut table_exists = false;
     let mut target_rows = None;
-    if path.exists() {
+    if path.try_exists()? {
         let canonical = std::fs::canonicalize(path)
             .map_err(|e| AppError::invalid(format!("cannot open database file: {e}")))?;
         let conn = safe_query::open_guarded(&canonical)?;
@@ -846,11 +830,12 @@ fn write_transaction(
     conn: &mut Connection,
     doc: &Document,
     plan: &mut [ColumnPlan],
-    table: &str,
+    spec: &DbExportSpec,
     mode: ExportMode,
     policy: ConflictPolicy,
     ctx: Option<&JobCtx>,
 ) -> AppResult<DbExportResult> {
+    let table = spec.table.trim();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let check = check_target(&tx, table, plan, mode)?;
@@ -862,7 +847,14 @@ fn write_transaction(
         ExportMode::Replace => {
             // DROP + CREATE inside the SAME transaction: a failure later in
             // the write rolls the drop back too, keeping the original table.
-            tx.execute_batch(&format!("DROP TABLE IF EXISTS {}", quote_ident(table)))?;
+            if check.exists {
+                if !spec.confirm_replace {
+                    return Err(AppError::invalid(
+                        "replacing a table requires explicit confirmation",
+                    ));
+                }
+                tx.execute_batch(&format!("DROP TABLE {}", quote_ident(table)))?;
+            }
             tx.execute_batch(&generated_ddl(table, plan))?;
         }
         ExportMode::Append => {}
@@ -897,7 +889,13 @@ fn write_transaction(
                 values.push(value);
             }
             match stmt.execute(rusqlite::params_from_iter(values)) {
-                Ok(_) => written += 1,
+                Ok(1) => written += 1,
+                Ok(_) => {
+                    return Err(AppError::invalid(format!(
+                        "row {} was not inserted as expected; the export was rolled back",
+                        i + 1
+                    )))
+                }
                 Err(rusqlite::Error::SqliteFailure(f, msg))
                     if f.code == rusqlite::ffi::ErrorCode::ConstraintViolation =>
                 {
@@ -957,8 +955,8 @@ fn write_transaction(
 
 /// Run one export end to end: revision guard, plan resolution, ONE
 /// transaction (validate → DDL → rows → commit). Any failure rolls back and
-/// leaves the database file unchanged; a file newly created for `create`
-/// mode is removed again on failure. The document read lock is held
+/// leaves the database file unchanged. New files are published only after
+/// a successful transaction. The document read lock is held
 /// throughout, so the exported rows are exactly one revision.
 pub(crate) fn run_export(
     handle: &SharedDocument,
@@ -968,12 +966,7 @@ pub(crate) fn run_export(
 ) -> AppResult<DbExportResult> {
     let mode = ExportMode::parse(&spec.mode)?;
     let policy = ConflictPolicy::parse(&spec.conflict_policy)?;
-    let table = validate_table_name(&spec.table)?;
-    if mode == ExportMode::Replace && !spec.confirm_replace {
-        return Err(AppError::invalid(
-            "replacing a table requires explicit confirmation",
-        ));
-    }
+    validate_table_name(&spec.table)?;
 
     let doc = handle
         .read()
@@ -982,18 +975,27 @@ pub(crate) fn run_export(
     let mut plan = base_plan(&doc, spec)?;
 
     let path = Path::new(&spec.path);
-    let existed = path.exists();
+    let existed = path.try_exists()?;
     if !existed && mode != ExportMode::Create {
         return Err(AppError::invalid(format!(
             "database file does not exist: {}",
             spec.path
         )));
     }
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if mode == ExportMode::Create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
-    let mut conn = Connection::open_with_flags(path, flags)
+    // Never clean up a failed create by deleting the requested destination.
+    // A second export or another application may have claimed it meanwhile.
+    let staging = if existed {
+        None
+    } else {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Some(tempfile::Builder::new().tempfile_in(dir)?)
+    };
+    let db_path = staging.as_ref().map_or(path, |file| file.path());
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = Connection::open_with_flags(db_path, flags)
         .map_err(|e| AppError::invalid(format!("cannot open database for writing: {e}")))?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     // SQLite's per-connection default is foreign_keys = OFF, so without this a
@@ -1017,16 +1019,15 @@ pub(crate) fn run_export(
     if let Some(ctx) = ctx {
         // Long statements (DROP of a huge table, constraint rebuilds) abort
         // through the progress handler; the per-row checks handle the rest.
-        safe_query::install_cancel_handler(&conn, ctx.cancel_token())?;
+        safe_query::install_cancel_handler(&mut conn, ctx.cancel_token())?;
     }
 
-    let result = write_transaction(&mut conn, &doc, &mut plan, table, mode, policy, ctx);
+    let result = write_transaction(&mut conn, &doc, &mut plan, spec, mode, policy, ctx)?;
     drop(conn);
-    if result.is_err() && !existed {
-        // `create` made the file; do not leave a stub behind on failure.
-        let _ = std::fs::remove_file(path);
+    if let Some(staging) = staging {
+        staging.persist_noclobber(path).map_err(|e| e.error)?;
     }
-    result
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,6 +1384,33 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_new_database_never_replaces_a_concurrent_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.sqlite");
+        let handle = shared_doc("id\n1\n2\n", &[]);
+        let spec = spec_for(&path, "out", "create");
+        let registry = JobRegistry::default();
+        let other = path.clone();
+        let ctx = registry.begin("dbExport", None, move |_| {
+            // The first progress event fires after the CREATE transaction
+            // starts. A different writer can still claim the final name.
+            if !other.exists() {
+                Connection::open(&other)
+                    .unwrap()
+                    .execute_batch("CREATE TABLE prior(id); INSERT INTO prior VALUES (99);")
+                    .unwrap();
+            }
+        });
+        let revision = handle.read().unwrap().revision();
+        assert!(run_export(&handle, revision, &spec, Some(&ctx)).is_err());
+        assert_eq!(
+            table_rows(&path, "prior", "id")[0][0].as_deref(),
+            Some("99")
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn failed_create_into_new_file_removes_the_stub() {
         let handle = shared_doc("n\nnot-a-number\n", &[(0, LogicalType::Integer)]);
         let dir = tempfile::tempdir().unwrap();
@@ -1560,6 +1588,44 @@ mod tests {
     // ----- PK conflict policies --------------------------------------------
 
     #[test]
+    fn append_honors_the_chosen_policy_over_table_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflicts.sqlite");
+        let setup = Connection::open(&path).unwrap();
+        setup.execute_batch(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, label TEXT UNIQUE ON CONFLICT IGNORE);
+             INSERT INTO t VALUES (1, 'original');",
+        ).unwrap();
+        drop(setup);
+        let handle = shared_doc("id,label\n1,changed\n2,original\n3,added\n", &[]);
+        let mut spec = spec_for(&path, "t", "append");
+        assert!(export(&handle, &spec).is_err());
+        spec.conflict_policy = "skip".into();
+        let result = export(&handle, &spec).unwrap();
+        assert_eq!((result.rows_written, result.rows_skipped), (1, 2));
+        let rows = table_rows(&path, "t", "id");
+        assert_eq!(rows[0][1].as_deref(), Some("original"));
+        assert_eq!(rows[1][1].as_deref(), Some("added"));
+    }
+
+    #[test]
+    fn ignored_inserts_are_not_reported_as_successes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = existing_db(dir.path());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON items WHEN NEW.id = 3
+             BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let handle = shared_doc("id,qty\n2,22\n3,33\n", &[]);
+        let spec = spec_for(&path, "items", "append");
+        assert!(export(&handle, &spec).is_err());
+        assert_eq!(table_rows(&path, "items", "id").len(), 1);
+    }
+
+    #[test]
     fn pk_conflict_abort_rolls_back_everything() {
         let dir = tempfile::tempdir().unwrap();
         let path = existing_db(dir.path());
@@ -1710,12 +1776,27 @@ mod tests {
     // ----- replace ----------------------------------------------------------
 
     #[test]
+    fn replace_of_absent_table_can_only_create_without_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = existing_db(dir.path());
+        let handle = shared_doc("v\nnew\n", &[]);
+        let spec = spec_for(&path, "fresh", "replace");
+        assert!(!preview(&handle, &spec).table_exists);
+        assert_eq!(export(&handle, &spec).unwrap().rows_written, 1);
+        // Even if the target appeared since the preview it must not be dropped.
+        assert!(export(&handle, &spec)
+            .unwrap_err()
+            .to_string()
+            .contains("confirmation"));
+    }
+
+    #[test]
     fn replace_requires_confirmation_and_is_fully_transactional() {
         let dir = tempfile::tempdir().unwrap();
         let path = existing_db(dir.path());
         let good = shared_doc("id,note\n7,fresh\n", &[(0, LogicalType::Integer)]);
 
-        // 1. No confirmation → refused before anything opens.
+        // 1. Without confirmation the existing table is preserved.
         let spec = spec_for(&path, "items", "replace");
         let err = export(&good, &spec).unwrap_err();
         assert!(err.to_string().contains("confirmation"), "{err}");

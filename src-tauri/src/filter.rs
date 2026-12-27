@@ -55,13 +55,21 @@ enum Test {
     Regex(Regex),
 }
 
-/// Lower-case a string unless the comparison is case-sensitive.
-fn norm(s: &str, case_sensitive: bool) -> String {
+/// Reuse one buffer throughout a scan. Unicode lowercasing can expand a
+/// character or depend on surrounding characters, so keep Rust's full
+/// conversion for non-ASCII values.
+fn norm<'a>(s: &'a str, case_sensitive: bool, buf: &'a mut String) -> &'a str {
     if case_sensitive {
-        s.to_string()
-    } else {
-        s.to_lowercase()
+        return s;
     }
+    if s.is_ascii() {
+        buf.clear();
+        buf.push_str(s);
+        buf.make_ascii_lowercase();
+    } else {
+        *buf = s.to_lowercase();
+    }
+    buf
 }
 
 /// Evaluate a filter spec over every data row, returning matching absolute
@@ -71,10 +79,11 @@ fn norm(s: &str, case_sensitive: bool) -> String {
 /// required equality/range conditions; those groups are skipped — the
 /// pruning is conservative, so the result is IDENTICAL to the full scan.
 pub fn matching_rows(doc: &Document, spec: &FilterGroup) -> AppResult<Vec<usize>> {
-    let compiled = compile_group(spec, &|col| doc.column_schema_at(col).cloned())?;
+    let compiled = compile_group(spec, doc)?;
     let mut out = Vec::new();
+    let mut buf = String::new();
     let mut visit = |i: usize, row: &[String]| {
-        if eval(&compiled, row) {
+        if eval(&compiled, row, &mut buf) {
             out.push(i);
         }
         Ok(true)
@@ -90,15 +99,20 @@ pub fn matching_rows(doc: &Document, spec: &FilterGroup) -> AppResult<Vec<usize>
     Ok(out)
 }
 
-fn compile_group(
-    g: &FilterGroup,
-    schema_of: &dyn Fn(usize) -> Option<ColumnSchema>,
-) -> AppResult<Compiled> {
+fn compile_group(g: &FilterGroup, doc: &Document) -> AppResult<Compiled> {
     let mut nodes = Vec::with_capacity(g.nodes.len());
     for node in &g.nodes {
         nodes.push(match node {
-            FilterNode::Condition(c) => compile_condition(c, schema_of)?,
-            FilterNode::Group(sub) => compile_group(sub, schema_of)?,
+            FilterNode::Condition(c) => {
+                if c.column >= doc.n_cols() {
+                    return Err(AppError::invalid(format!(
+                        "filter column {} is out of range",
+                        c.column
+                    )));
+                }
+                compile_condition(c, &|col| doc.column_schema_at(col).cloned())?
+            }
+            FilterNode::Group(sub) => compile_group(sub, doc)?,
         });
     }
     Ok(Compiled::Group {
@@ -138,7 +152,11 @@ fn compile_condition(
     schema_of: &dyn Fn(usize) -> Option<ColumnSchema>,
 ) -> AppResult<Compiled> {
     let cs = c.case_sensitive;
-    let v = norm(&c.value, cs);
+    let v = if cs {
+        c.value.clone()
+    } else {
+        c.value.to_lowercase()
+    };
     let test = match c.op {
         FilterOp::Equals => Test::Equals(v, cs),
         FilterOp::NotEquals => Test::NotEquals(v, cs),
@@ -170,7 +188,7 @@ fn parse_num(value: &str) -> AppResult<f64> {
     analyze::as_number(value).ok_or_else(|| AppError::invalid(format!("'{value}' is not a number")))
 }
 
-fn eval(node: &Compiled, row: &[String]) -> bool {
+fn eval(node: &Compiled, row: &[String], buf: &mut String) -> bool {
     match node {
         Compiled::Group { conj, nodes } => {
             // An empty group is neutral — it matches every row regardless of the
@@ -179,18 +197,18 @@ fn eval(node: &Compiled, row: &[String]) -> bool {
                 return true;
             }
             match conj {
-                Conjunction::And => nodes.iter().all(|n| eval(n, row)),
-                Conjunction::Or => nodes.iter().any(|n| eval(n, row)),
+                Conjunction::And => nodes.iter().all(|n| eval(n, row, buf)),
+                Conjunction::Or => nodes.iter().any(|n| eval(n, row, buf)),
             }
         }
         Compiled::Condition { column, test } => {
             let cell = row.get(*column).map(String::as_str).unwrap_or("");
-            eval_test(test, cell)
+            eval_test(test, cell, buf)
         }
     }
 }
 
-fn eval_test(test: &Test, cell: &str) -> bool {
+fn eval_test(test: &Test, cell: &str, buf: &mut String) -> bool {
     match test {
         Test::IsEmpty => cell.trim().is_empty(),
         Test::NotEmpty => !cell.trim().is_empty(),
@@ -221,12 +239,12 @@ fn eval_test(test: &Test, cell: &str) -> bool {
                 _ => false,
             }
         }
-        Test::Equals(v, cs) => &norm(cell, *cs) == v,
-        Test::NotEquals(v, cs) => &norm(cell, *cs) != v,
-        Test::Contains(v, cs) => norm(cell, *cs).contains(v.as_str()),
-        Test::NotContains(v, cs) => !norm(cell, *cs).contains(v.as_str()),
-        Test::StartsWith(v, cs) => norm(cell, *cs).starts_with(v.as_str()),
-        Test::EndsWith(v, cs) => norm(cell, *cs).ends_with(v.as_str()),
+        Test::Equals(v, cs) => norm(cell, *cs, buf) == v,
+        Test::NotEquals(v, cs) => norm(cell, *cs, buf) != v,
+        Test::Contains(v, cs) => norm(cell, *cs, buf).contains(v.as_str()),
+        Test::NotContains(v, cs) => !norm(cell, *cs, buf).contains(v.as_str()),
+        Test::StartsWith(v, cs) => norm(cell, *cs, buf).starts_with(v.as_str()),
+        Test::EndsWith(v, cs) => norm(cell, *cs, buf).ends_with(v.as_str()),
     }
 }
 
@@ -262,6 +280,40 @@ mod tests {
         let g = group(Conjunction::And, vec![cond(0, FilterOp::Contains, "ap")]);
         // "Apple" and "apricot" contain "ap" (case-insensitive).
         assert_eq!(matching_rows(&d, &g).unwrap(), vec![0, 2]);
+    }
+
+    #[test]
+    fn shared_buffer_keeps_text_filter_semantics_across_rows_and_conditions() {
+        let mut buf = String::new();
+        for cs in [false, true] {
+            for cell in ["A long STATUS", "École", "İ", "ΟΣ", "K", "A", "", "No"] {
+                for value in ["", "STATUS", "É", "i", "ς", "k", "No"] {
+                    let norm = |s: &str| if cs { s.to_string() } else { s.to_lowercase() };
+                    let (s, v) = (norm(cell), norm(value));
+                    for (op, expected) in [
+                        (FilterOp::Equals, s == v),
+                        (FilterOp::NotEquals, s != v),
+                        (FilterOp::Contains, s.contains(&v)),
+                        (FilterOp::NotContains, !s.contains(&v)),
+                        (FilterOp::StartsWith, s.starts_with(&v)),
+                        (FilterOp::EndsWith, s.ends_with(&v)),
+                    ] {
+                        let c = FilterCondition {
+                            column: 0,
+                            op,
+                            value: value.into(),
+                            case_sensitive: cs,
+                        };
+                        let compiled = compile_condition(&c, &|_| None).unwrap();
+                        assert_eq!(
+                            eval(&compiled, &[cell.to_string()], &mut buf),
+                            expected,
+                            "{cell:?} {c:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -334,7 +386,7 @@ mod tests {
         };
         let stats = d.selection_stats(rect).unwrap();
         assert_eq!(stats.numeric_count, 2);
-        assert_eq!(stats.sum, 6.0); // 2 + 4, not the hidden 1 or 3
+        assert_eq!(stats.sum, Some(6.0)); // 2 + 4, not the hidden 1 or 3
     }
 
     #[test]

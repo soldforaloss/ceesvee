@@ -173,8 +173,8 @@ impl ColumnarExportReportCache {
         Arc::clone(&self.0)
     }
 
-    pub fn get(&self, job_id: u64) -> Option<ColumnarExportReport> {
-        self.0.lock().ok()?.get(&job_id).cloned()
+    pub fn get(&self, job_id: u64, consume: Option<bool>) -> Option<ColumnarExportReport> {
+        crate::job::read_result(&self.0, job_id, consume)
     }
 }
 
@@ -704,6 +704,7 @@ pub fn run(
     ctx: &JobCtx,
 ) -> AppResult<ColumnarExportReport> {
     doc.check_revision(expected_revision)?;
+    ctx.check()?;
     let plan = plan(doc, options, scope, ctx)?;
     let fields: Vec<Field> = plan.cols.iter().map(field_of).collect();
     let schema: SchemaRef = Arc::new(ArrowSchema::new(fields));
@@ -747,6 +748,7 @@ pub fn run(
                 writer.finish().map_err(write_err)?;
             }
         }
+        ctx.check()?;
         Ok(counting.bytes)
     })?;
     ctx.flush_progress();
@@ -1393,6 +1395,27 @@ mod tests {
     }
 
     // ----- guards ----------------------------------------------------------
+
+    #[test]
+    fn cancelled_empty_export_preserves_the_existing_file() {
+        let mut d = doc_from("a\n1", true);
+        d.set_filter(vec![]).unwrap();
+        let (registry, ctx) = ctx();
+        registry.cancel(ctx.id);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("existing.parquet");
+        std::fs::write(&dest, b"original").unwrap();
+        let result = run(
+            &d,
+            &dest,
+            &options(ColumnarFormat::Parquet),
+            &ExportScope::VisibleRows,
+            d.revision(),
+            &ctx,
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_eq!(std::fs::read(dest).unwrap(), b"original");
+    }
 
     #[test]
     fn cancelled_export_removes_all_output() {

@@ -2,9 +2,10 @@
 // Commands read and drive the Zustand store directly; components render
 // state, the registry owns behaviour.
 
+import { open } from "@tauri-apps/plugin-dialog";
 import { parseCellRef } from "./cellRef";
 import { registry, type AppCommand } from "./commands";
-import { IS_MAC } from "./shortcuts";
+import { bindingFromEvent, IS_MAC } from "./shortcuts";
 import { checkForUpdates } from "./updater";
 import { useStore, type ModalName } from "../store/useStore";
 
@@ -15,6 +16,15 @@ function state() {
   return useStore.getState();
 }
 
+/** Rebound primary shortcuts take priority over fixed aliases. Inline grid
+ * editors resolve the same commands but must commit before executing them. */
+export function shortcutCommand(event: KeyboardEvent): AppCommand | undefined {
+  if (event.isComposing || event.getModifierState?.("AltGraph")) return;
+  const binding = bindingFromEvent(event);
+  if (!binding) return;
+  return registry.bindings(state().settings?.shortcutOverrides).byKey.get(binding);
+}
+
 function needsDoc(): string | null {
   return state().activeId == null ? NO_DOC : null;
 }
@@ -23,6 +33,7 @@ function needsEditable(): string | null {
   const s = state();
   if (s.activeId == null) return NO_DOC;
   const meta = s.tabs.find((t) => t.id === s.activeId);
+  if (meta?.follow) return "The document is read-only while following";
   return meta?.backing === "indexedReadOnly" ? READ_ONLY : null;
 }
 
@@ -43,6 +54,14 @@ function openModal(modal: ModalName): void {
   state().setModal(modal);
 }
 
+function goTo(row: number, col: number): string | null {
+  const meta = activeMeta();
+  if (!meta) return NO_DOC;
+  if (row >= meta.totalRowCount || col >= meta.colCount) return "That cell is outside the document";
+  void state().jumpToCell(row, col);
+  return null;
+}
+
 function staticCommands(): AppCommand[] {
   return [
     // ----- File ------------------------------------------------------------
@@ -58,11 +77,30 @@ function staticCommands(): AppCommand[] {
     {
       id: "file.open",
       title: "Open file…",
-      keywords: ["browse", "load", "csv"],
+      keywords: ["browse", "load", "csv", "multiple", "files"],
       category: "File",
       defaultShortcut: "mod+o",
       allowInEditable: true,
       run: () => void state().openDialog(),
+    },
+    {
+      id: "file.reopenClosed",
+      title: "Reopen last closed file",
+      keywords: ["restore", "tab", "recent"],
+      category: "File",
+      defaultShortcut: "mod+shift+t",
+      allowInEditable: true,
+      unavailableReason: () => (state().closedPaths.length ? null : "No recently closed file"),
+      run: () => void state().reopenClosed(),
+    },
+    {
+      id: "file.clearRecent",
+      title: "Clear recent files",
+      keywords: ["history", "privacy"],
+      category: "File",
+      unavailableReason: () =>
+        state().recent.length || state().closedPaths.length ? null : "No recent files",
+      run: () => state().clearRecent(),
     },
     {
       id: "file.openJson",
@@ -130,6 +168,16 @@ function staticCommands(): AppCommand[] {
       allowInEditable: true,
       unavailableReason: needsEditable,
       run: () => void state().saveActive(true),
+    },
+    {
+      id: "file.saveAll",
+      title: "Save all changed tabs",
+      keywords: ["write", "documents", "files"],
+      category: "File",
+      defaultShortcut: "mod+alt+s",
+      allowInEditable: true,
+      unavailableReason: () => (state().saving ? "A save is already in progress" : needsDoc()),
+      run: () => void state().saveAllTabs(),
     },
     {
       id: "file.export",
@@ -348,7 +396,9 @@ function staticCommands(): AppCommand[] {
       run: () => {
         const s = state();
         const meta = activeMeta();
-        const at = s.selectedRows.length ? Math.max(...s.selectedRows) + 1 : (meta?.rowCount ?? 0);
+        const at = s.selectedRows.length
+          ? s.selectedRows.reduce((a, b) => Math.max(a, b)) + 1
+          : (meta?.rowCount ?? 0);
         void s.insertRows(at, 1);
       },
     },
@@ -592,17 +642,15 @@ function staticCommands(): AppCommand[] {
       category: "File",
       unavailableReason: () => null,
       run: () => {
-        void (async () => {
-          const { open } = await import("@tauri-apps/plugin-dialog");
-          const chosen = await open({
-            filters: [
-              { name: "Delimited text", extensions: ["csv", "tsv", "tab", "txt", "psv", "dat"] },
-            ],
-          });
-          if (typeof chosen === "string") {
-            await state().startFollowFile(chosen);
-          }
-        })();
+        void open({
+          filters: [
+            { name: "Delimited text", extensions: ["csv", "tsv", "tab", "txt", "psv", "dat"] },
+          ],
+        })
+          .then((chosen) => {
+            if (typeof chosen === "string") return state().startFollowFile(chosen);
+          })
+          .catch((e) => state().setError(String(e)));
       },
     },
     {
@@ -610,7 +658,8 @@ function staticCommands(): AppCommand[] {
       title: "Advanced import…",
       keywords: ["dialect", "preamble", "comment", "quote", "escape", "header rows", "skip"],
       category: "File",
-      unavailableReason: needsEditable,
+      unavailableReason: () =>
+        needsEditable() ?? (activeMeta()?.path ? null : "Save the document to a file first"),
       run: () => openModal("dialect"),
     },
     {
@@ -956,8 +1005,7 @@ function staticCommands(): AppCommand[] {
       runWith: (arg) => {
         const ref = parseCellRef(arg);
         if (!ref) return "Enter a row number, e.g. 120";
-        void state().jumpToCell(ref.row, 0);
-        return null;
+        return goTo(ref.row, 0);
       },
     },
     {
@@ -971,8 +1019,7 @@ function staticCommands(): AppCommand[] {
       runWith: (arg) => {
         const ref = parseCellRef(arg);
         if (!ref) return "Enter a cell like C42 or 42,3";
-        void state().jumpToCell(ref.row, ref.col);
-        return null;
+        return goTo(ref.row, ref.col);
       },
     },
     {

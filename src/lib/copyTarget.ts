@@ -27,18 +27,20 @@ export function resolveCopyTarget(
   rect: RectSelection | null,
   selectedRows: number[],
   selectedCols: number[],
-  colCount: number,
+  visibleCols: number[],
 ): CopyTarget | null {
-  const allCols = Array.from({ length: colCount }, (_, i) => i);
-  if (scope === "visible") return { rows: null, cols: allCols };
+  if (scope === "visible") return { rows: null, cols: visibleCols };
   if (rect) {
     return {
       rows: Array.from({ length: rect.height }, (_, i) => rect.y + i),
       cols: [...rect.cols],
     };
   }
-  if (selectedRows.length) return { rows: [...selectedRows], cols: allCols };
-  if (selectedCols.length) return { rows: null, cols: [...selectedCols] };
+  if (selectedRows.length) return { rows: [...selectedRows], cols: visibleCols };
+  if (selectedCols.length) {
+    const selected = new Set(selectedCols);
+    return { rows: null, cols: visibleCols.filter((col) => selected.has(col)) };
+  }
   return null;
 }
 

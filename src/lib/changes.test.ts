@@ -17,6 +17,8 @@ const change = (id: number): ChangeSummary => ({
 describe("change helpers", () => {
   it("labels known kinds and passes unknown ones through", () => {
     expect(changeKindLabel("cellEdits")).toBe("Cell edits");
+    expect(changeKindLabel("headerMode")).toBe("Change header row");
+    expect(changeKindLabel("undoSaved")).toBe("Undid saved changes");
     expect(changeKindLabel("deleteRows")).toBe("Delete rows");
     expect(changeKindLabel("somethingNew")).toBe("somethingNew");
   });

@@ -68,16 +68,19 @@ export interface RebuildRow {
   conflict: boolean;
 }
 
-/** A rejected output-path configuration (mirrors the two backend checks). */
+// Keep in sync with json_export::MAX_PATH_DEPTH. Allow room for the outer array.
+const MAX_PATH_DEPTH = 126;
+
+/** A rejected output-path configuration (mirrors the backend checks). */
 export interface PathConflict {
-  kind: "duplicate" | "prefix";
+  kind: "duplicate" | "prefix" | "depth";
   message: string;
   /** The column headers involved. */
-  columns: [string, string];
+  columns: [string] | [string, string];
 }
 
 /**
- * Detect the FIRST duplicate or prefix conflict across the output paths, in
+ * Detect the FIRST conflict across the output paths, in
  * the same order and with the same semantics as
  * `json_export::check_output_paths`. Returns null when the configuration is
  * writable. The positional `arrays` format has no keys, so it never conflicts
@@ -87,9 +90,16 @@ export function findPathConflict(headers: string[], rebuildNested: boolean): Pat
   const paths = headers.map((h) => outputPathFor(h, rebuildNested));
   const key = (segs: string[]) => JSON.stringify(segs);
 
-  // 1. Exact duplicate output paths.
+  // Bound nesting before building every prefix of a deeply dotted header.
   const seen = new Map<string, string>();
   for (let i = 0; i < headers.length; i++) {
+    if (paths[i].length > MAX_PATH_DEPTH) {
+      return {
+        kind: "depth",
+        message: `Nested JSON paths can have at most ${MAX_PATH_DEPTH} levels. Shorten the header or turn off rebuilding nested objects.`,
+        columns: [headers[i]],
+      };
+    }
     const k = key(paths[i]);
     const first = seen.get(k);
     if (first !== undefined) {
@@ -102,7 +112,7 @@ export function findPathConflict(headers: string[], rebuildNested: boolean): Pat
     seen.set(k, headers[i]);
   }
 
-  // 2. A full path landing on a PROPER prefix of another path (a value where
+  // A full path landing on a PROPER prefix of another path (a value where
   //    another column nests an object) — checked in both directions.
   const prefixes = new Map<string, string>();
   for (let i = 0; i < headers.length; i++) {

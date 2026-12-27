@@ -147,7 +147,7 @@ enum Cell {
     Count(u64),
     CountNonBlank(u64),
     Sum(f64, bool),
-    Mean(f64, u64),
+    Mean(f64, usize),
     Median(Vec<f64>),
     Min(Option<f64>),
     Max(Option<f64>),
@@ -194,10 +194,10 @@ impl Cell {
                     *any = true;
                 }
             }
-            Cell::Mean(total, count) => {
+            Cell::Mean(mean, count) => {
                 if let Some(v) = number() {
-                    *total += v;
                     *count += 1;
+                    *mean = analyze::update_mean(*mean, v, *count);
                 }
             }
             Cell::Median(values) => {
@@ -236,9 +236,9 @@ impl Cell {
                     String::new()
                 }
             }
-            Cell::Mean(total, count) => {
+            Cell::Mean(mean, count) => {
                 if count > 0 {
-                    format_number(total / count as f64)
+                    format_number(mean)
                 } else {
                     String::new()
                 }
@@ -252,7 +252,7 @@ impl Cell {
                     format_number(if values.len() % 2 == 1 {
                         values[mid]
                     } else {
-                        (values[mid - 1] + values[mid]) / 2.0
+                        values[mid - 1].midpoint(values[mid])
                     })
                 }
             }
@@ -691,6 +691,11 @@ mod tests {
 
         let median = run_reshape(&d, &pivot_spec(PivotAgg::Median)).unwrap();
         assert_eq!(median.rows()[0], vec!["a", "2", "10"]);
+        let extremes = doc("k,h,v\na,x,1e308\na,x,1e308\n");
+        let mean = run_reshape(&extremes, &pivot_spec(PivotAgg::Mean)).unwrap();
+        assert_eq!(analyze::as_number(&mean.rows()[0][1]), Some(1e308));
+        let median = run_reshape(&extremes, &pivot_spec(PivotAgg::Median)).unwrap();
+        assert_eq!(analyze::as_number(&median.rows()[0][1]), Some(1e308));
     }
 
     #[test]

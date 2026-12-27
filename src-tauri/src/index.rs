@@ -14,6 +14,7 @@
 //! process lives, so [`sweep_stale`] can safely delete directories left
 //! behind by an abnormal termination.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -24,9 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use encoding_rs::{Encoding, UTF_8};
 use serde::Serialize;
 
-use crate::dto::FileFingerprint;
 use crate::error::{AppError, AppResult};
-use crate::parse::{ImportInfo, RaggedSample};
+use crate::parse::{ImportInfo, RecordShapes};
 use crate::{delimiter, encoding, util};
 
 /// Bytes read from the source per scan step (tests shrink this to force
@@ -34,12 +34,12 @@ use crate::{delimiter, encoding, util};
 const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 /// Records materialised at a time during sequential visits.
 const VISIT_BLOCK: usize = 4096;
+/// Also budget bytes: an outlier can make every padded row extremely wide.
+/// One large record may exceed this target and is then read on its own.
+const VISIT_BYTES: u64 = 16 * 1024 * 1024;
 /// Scattered reads coalesce indices whose gap is at most this many records
 /// into one contiguous read.
 const COALESCE_GAP: usize = 64;
-/// Ragged-record samples retained per distinct field count (the merged result
-/// is capped to [`RAGGED_SAMPLE_LIMIT`], matching `parse.rs`).
-const RAGGED_SAMPLE_LIMIT: usize = 1000;
 /// Bytes sampled by [`estimate`] to extrapolate row count and memory.
 const PROBE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -71,14 +71,11 @@ struct Scanner {
     record_delims: usize,
     record_has_bytes: bool,
     saw_crlf: bool,
+    probe_only: bool,
+    records: usize,
+    max_fields: usize,
     offsets: Vec<u64>,
-    /// field-count histogram over all records (small: one entry per distinct
-    /// field count).
-    histogram: HashMap<usize, usize>,
-    /// First [`RAGGED_SAMPLE_LIMIT`] `(line, record index)` per distinct
-    /// field count, so ragged samples can be reconstructed once the modal
-    /// count is known without retaining every record's shape.
-    shape_samples: HashMap<usize, Vec<(u64, usize)>>,
+    shapes: RecordShapes,
 }
 
 impl Scanner {
@@ -96,21 +93,25 @@ impl Scanner {
             record_delims: 0,
             record_has_bytes: false,
             saw_crlf: false,
+            probe_only: false,
+            records: 0,
+            max_fields: 0,
             offsets: Vec::new(),
-            histogram: HashMap::new(),
-            shape_samples: HashMap::new(),
+            shapes: RecordShapes::default(),
         }
     }
 
     fn emit_record(&mut self) {
         let fields = self.record_delims + 1;
-        self.offsets.push(self.record_start);
-        let record = self.offsets.len() - 1;
-        *self.histogram.entry(fields).or_insert(0) += 1;
-        let bucket = self.shape_samples.entry(fields).or_default();
-        if bucket.len() < RAGGED_SAMPLE_LIMIT {
-            bucket.push((self.record_line, record));
+        self.records += 1;
+        self.max_fields = self.max_fields.max(fields);
+        // The pre-open estimate needs two counters, never per-row offsets
+        // or import diagnostics. A 4 MiB sample can contain millions of rows.
+        if self.probe_only {
+            return;
         }
+        self.offsets.push(self.record_start);
+        self.shapes.add(self.records - 1, self.record_line, fields);
     }
 
     fn feed(&mut self, chunk: &[u8]) {
@@ -190,51 +191,24 @@ impl Scanner {
         }
     }
 
-    /// Flush the final record (no trailing newline) and summarise shapes.
-    /// Returns `(offsets, data_len, saw_crlf, import, max_fields)`.
-    fn finish(mut self) -> (Vec<u64>, u64, bool, ImportInfo, usize) {
+    fn flush_tail(&mut self) {
         if self.record_has_bytes || self.in_quotes {
             self.emit_record();
         }
-        let max_fields = self.histogram.keys().copied().max().unwrap_or(0);
-        // Modal count; ties resolve toward the larger count (parse.rs rule).
-        let modal_field_count = self
-            .histogram
-            .iter()
-            .max_by_key(|&(count, freq)| (*freq, *count))
-            .map(|(count, _)| *count)
-            .unwrap_or(0);
-        let total: usize = self.histogram.values().sum();
-        let ragged_total = total - self.histogram.get(&modal_field_count).unwrap_or(&0);
+    }
 
-        let mut ragged: Vec<(u64, usize, usize)> = self
-            .shape_samples
-            .into_iter()
-            .filter(|&(fields, _)| fields != modal_field_count)
-            .flat_map(|(fields, bucket)| {
-                bucket
-                    .into_iter()
-                    .map(move |(line, record)| (line, record, fields))
-            })
-            .collect();
-        // Record start lines strictly increase, so line order IS record order.
-        ragged.sort_unstable();
-        ragged.truncate(RAGGED_SAMPLE_LIMIT);
-
-        let import = ImportInfo {
-            had_decode_errors: false, // caller overrides
-            ragged_total,
-            ragged_samples: ragged
-                .into_iter()
-                .map(|(line, record, fields)| RaggedSample {
-                    record,
-                    line,
-                    fields,
-                })
-                .collect(),
-            modal_field_count,
-        };
-        (self.offsets, self.pos, self.saw_crlf, import, max_fields)
+    /// Flush the final record (no trailing newline) and summarise shapes.
+    /// Returns `(offsets, data_len, saw_crlf, import, max_fields)`.
+    fn finish(mut self) -> (Vec<u64>, u64, bool, ImportInfo, usize) {
+        self.flush_tail();
+        let import = self.shapes.finish(false); // caller supplies the decoder result
+        (
+            self.offsets,
+            self.pos,
+            self.saw_crlf,
+            import,
+            self.max_fields,
+        )
     }
 }
 
@@ -265,7 +239,7 @@ impl IndexDirGuard {
             COUNTER.fetch_add(1, Ordering::Relaxed),
             nanos
         ));
-        fs::create_dir_all(&dir)?;
+        fs::create_dir(&dir)?;
         let lock = File::create(dir.join("lock"))?;
         // Advisory (POSIX) / mandatory (Windows) exclusive lock marks the
         // directory as owned by a live process.
@@ -306,18 +280,17 @@ pub fn sweep_stale(root: &Path) {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !entry.file_name().to_string_lossy().starts_with("idx-")
+        {
             continue;
         }
-        let lock_path = dir.join("lock");
-        let owned_elsewhere = match File::open(&lock_path) {
-            Ok(file) => file.try_lock().is_err(), // still locked -> owner alive
-            // No lock file at all: not one of ours or half-created; treat a
-            // missing lock as stale, anything else (permission) as in use.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => true,
+        // A cache without a lock file may still be under construction.
+        let Ok(file) = util::regular_file(&dir.join("lock")) else {
+            continue;
         };
-        if !owned_elsewhere {
+        if file.try_lock().is_ok() {
+            drop(file);
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -347,6 +320,14 @@ pub struct IndexedFile {
     pub import: ImportInfo,
 }
 
+/// Some regular files (notably Linux procfs) report zero bytes even when
+/// reads return data. Use the size only to avoid overallocating small probes.
+fn read_probe(file: impl Read, size: u64, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut probe = Vec::with_capacity(size.min(limit as u64) as usize);
+    file.take(limit as u64).read_to_end(&mut probe)?;
+    Ok(probe)
+}
+
 /// Scan `source` and build its record index, streaming the file in chunks.
 /// Non-UTF-8 sources are transcoded into a UTF-8 cache file under
 /// `cache_root`. `progress` receives byte deltas of the SOURCE file and may
@@ -362,19 +343,12 @@ pub fn build_index(
     } else {
         settings.chunk_size
     };
-    let mut file = File::open(source)?;
+    let mut file = util::regular_file(source)?;
+    let original = file.metadata()?;
 
     // ---- probe: encoding + delimiter from the first chunk -----------------
-    let mut probe = vec![0u8; chunk_size.max(64 * 1024)];
-    let mut probe_len = 0usize;
-    while probe_len < probe.len() {
-        let n = file.read(&mut probe[probe_len..])?;
-        if n == 0 {
-            break;
-        }
-        probe_len += n;
-    }
-    probe.truncate(probe_len);
+    let probe_limit = chunk_size.max(64 * 1024);
+    let probe = read_probe(&mut file, original.len(), probe_limit)?;
 
     let (enc, had_bom) = match settings.encoding {
         Some(e) => {
@@ -383,7 +357,7 @@ pub fn build_index(
                 .unwrap_or(false);
             (e, had_bom)
         }
-        None => encoding::detect(&probe),
+        None => encoding::detect_sample(&probe, probe.len() as u64 == original.len()),
     };
     let (probe_text, _) = encoding::decode(&probe, enc);
     if probe_text.as_bytes().iter().take(8192).any(|&b| b == 0) {
@@ -396,7 +370,6 @@ pub fn build_index(
         .unwrap_or_else(|| delimiter::detect(&probe_text));
 
     // ---- full scan ---------------------------------------------------------
-    file.seek(SeekFrom::Start(0))?;
     let utf8_direct = enc == UTF_8;
     let bom_len = if had_bom {
         Encoding::for_bom(&probe).map(|(_, len)| len).unwrap_or(0)
@@ -404,6 +377,11 @@ pub fn build_index(
         0
     };
 
+    // Replay the in-memory probe, then continue from the file's current
+    // position. Only the direct path strips its own BOM; the decoder handles
+    // a matching BOM for transcoded data.
+    let start = if utf8_direct { bom_len } else { 0 };
+    let mut file = probe[start..].chain(file);
     let mut had_decode_errors = false;
     let mut buf = vec![0u8; chunk_size];
 
@@ -412,7 +390,6 @@ pub fn build_index(
         // on read, so damage is tolerated without a cache copy.
         let mut scanner = Scanner::new(delim, bom_len as u64);
         let mut checker = Utf8Checker::default();
-        file.seek(SeekFrom::Start(bom_len as u64))?;
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
@@ -430,7 +407,9 @@ pub fn build_index(
         let guard = IndexDirGuard::create(cache_root)?;
         let cache_path = guard.cache_file();
         let mut writer = BufWriter::new(File::create(&cache_path)?);
-        let mut decoder = enc.new_decoder(); // strips a BOM itself
+        // Strip only a matching BOM: a conflicting one must not override
+        // the encoding the user explicitly chose.
+        let mut decoder = enc.new_decoder_with_bom_removal();
         let mut scanner = Scanner::new(delim, 0);
         let mut decoded = String::with_capacity(chunk_size + 16);
         loop {
@@ -470,11 +449,12 @@ pub fn build_index(
         .unwrap_or_else(|| source.to_path_buf());
     // Direct-read indexes remember the source's identity as of the scan so
     // window reads can detect ANY later rewrite (see `source_check`).
-    let source_check = if guard.is_none() {
-        util::stat_fingerprint(source)
-    } else {
-        None
-    };
+    if source_changed(&original, &source.metadata()?) {
+        return Err(AppError::Other(
+            "the source file changed during indexing; reopen the document".into(),
+        ));
+    }
+    let source_check = guard.is_none().then_some(original);
 
     let mut handle = IndexHandle {
         data_path,
@@ -488,8 +468,7 @@ pub fn build_index(
     };
 
     // ---- header row --------------------------------------------------------
-    let first = handle.read_records_abs(0, 1)?;
-    let first_record = first.first().cloned().unwrap_or_default();
+    let first_record = handle.read_records(0, 1)?.pop().unwrap_or_default();
     let has_header_row = settings
         .has_header_row
         .unwrap_or_else(|| util::looks_like_header(&first_record));
@@ -528,11 +507,15 @@ impl Utf8Checker {
         if self.invalid {
             return;
         }
-        // The carry is at most 3 bytes (a valid prefix of one multi-byte
-        // character), so this buffer is chunk-sized at worst.
-        let mut data = std::mem::take(&mut self.carry);
-        data.extend_from_slice(chunk);
-        if let Err(e) = std::str::from_utf8(&data) {
+        // Validate the input in place unless a character straddled chunks.
+        let mut joined = std::mem::take(&mut self.carry);
+        let data = if joined.is_empty() {
+            chunk
+        } else {
+            joined.extend_from_slice(chunk);
+            &joined
+        };
+        if let Err(e) = std::str::from_utf8(data) {
             if e.error_len().is_some() {
                 self.invalid = true;
             } else {
@@ -548,6 +531,19 @@ impl Utf8Checker {
 }
 
 // ----- the handle ------------------------------------------------------------------
+
+/// Keep full filesystem timestamp precision for in-process checks. The
+/// millisecond fingerprint sent to the UI can miss fast same-length rewrites.
+fn source_changed(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return true;
+        }
+    }
+    before.len() != after.len() || before.modified().ok() != after.modified().ok()
+}
 
 /// A built record index: offsets into `data_path` (the UTF-8 source or the
 /// UTF-8 cache). Cheap to hold; every read opens, seeks and parses just the
@@ -566,7 +562,7 @@ pub struct IndexHandle {
     /// so an in-place rewrite — even one that keeps the length — errors
     /// instead of slicing stale offsets over new bytes. `None` for the cache
     /// path (the cache file is private to this process).
-    source_check: Option<FileFingerprint>,
+    source_check: Option<fs::Metadata>,
     /// Keeps the UTF-8 cache directory (when one exists) alive for the
     /// handle's lifetime; dropping the handle deletes it.
     #[allow(dead_code)] // held for its Drop effect
@@ -602,65 +598,155 @@ impl IndexHandle {
     /// Read data records `[start, end)` (data-record coordinates: the header
     /// record, when present, is transparent). Rows are padded to `n_cols`.
     pub fn read_records(&self, start: usize, end: usize) -> AppResult<Vec<Vec<String>>> {
-        self.read_records_abs(start + self.first_data, end + self.first_data)
+        let end = end.min(self.n_data_records());
+        let mut rows = Vec::new();
+        if start < end {
+            self.visit_block(start, end, |_, row| {
+                rows.push(std::mem::take(row));
+                Ok(true)
+            })?;
+        }
+        Ok(rows)
     }
 
-    /// Read absolute records `[start, end)` (header included in the range).
-    fn read_records_abs(&self, start: usize, end: usize) -> AppResult<Vec<Vec<String>>> {
-        let end = end.min(self.offsets.len());
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        let a = self.offsets[start];
-        let b = if end == self.offsets.len() {
-            self.data_len
-        } else {
-            self.offsets[end]
-        };
+    /// Estimate a nonempty absolute range including padding, row storage,
+    /// the source window, parser buffer and decoded strings.
+    fn window_bytes(&self, start: usize, end: usize) -> u64 {
+        let last = self.offsets.get(end).copied().unwrap_or(self.data_len);
+        let row = (self.n_cols as u64)
+            .saturating_mul(size_of::<String>() as u64)
+            .saturating_add(size_of::<Vec<String>>() as u64);
+        (last - self.offsets[start])
+            .saturating_mul(3)
+            .saturating_add(row.saturating_mul((end - start) as u64))
+    }
 
+    /// Limit both sequential reads and sparse runs, including any skipped
+    /// records between nearby selected rows, to the same memory target.
+    fn visit_end(&self, start: usize, end: usize) -> usize {
+        let mut stop = end.min(start.saturating_add(VISIT_BLOCK));
+        while stop > start + 1
+            && self.window_bytes(start + self.first_data, stop + self.first_data) > VISIT_BYTES
+        {
+            stop = start + (stop - start) / 2;
+        }
+        stop
+    }
+
+    fn open_checked(&self) -> AppResult<File> {
         // A direct-read source must still be the file that was scanned: an
         // in-place rewrite that kept the length would otherwise be sliced
         // silently with stale offsets.
-        if let Some(expected) = self.source_check {
-            if util::stat_fingerprint(&self.data_path) != Some(expected) {
-                return Err(AppError::Other(
-                    "the source file changed on disk; reload the document".into(),
-                ));
-            }
-        }
+        let file = util::regular_file(&self.data_path)?;
+        self.check_version(&file.metadata()?)?;
+        Ok(file)
+    }
 
-        let mut file = File::open(&self.data_path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < b {
+    fn check_version(&self, metadata: &fs::Metadata) -> AppResult<()> {
+        if metadata.len() < self.data_len
+            || self
+                .source_check
+                .as_ref()
+                .is_some_and(|before| source_changed(before, metadata))
+        {
             return Err(AppError::Other(
                 "the source file changed on disk; reload the document".into(),
             ));
         }
-        file.seek(SeekFrom::Start(a))?;
-        let mut window = vec![0u8; (b - a) as usize];
-        file.read_exact(&mut window)?;
+        Ok(())
+    }
 
+    fn data_offset(&self, row: usize) -> u64 {
+        self.offsets
+            .get(row + self.first_data)
+            .copied()
+            .unwrap_or(self.data_len)
+    }
+
+    /// Append one bounded run of data records to the current read buffer.
+    fn read_run(
+        &self,
+        file: &mut File,
+        start: usize,
+        end: usize,
+        window: &mut Vec<u8>,
+    ) -> AppResult<()> {
+        if self.window_bytes(start + self.first_data, end + self.first_data)
+            > MEMORY_DECISION_THRESHOLD
+        {
+            return Err(AppError::invalid(
+                "reading this record window would use over 1 GiB. Check the delimiter or reduce the record size",
+            ));
+        }
+        let a = self.data_offset(start);
+        let b = self.data_offset(end);
+        file.seek(SeekFrom::Start(a))?;
+        let base = window.len();
+        window.resize(base + (b - a) as usize, 0);
+        file.read_exact(&mut window[base..])?;
+        Ok(())
+    }
+
+    /// Decode into one reusable row. A collector may take ownership of its
+    /// contents instead of copying them. Stopping skips the rest of the block.
+    fn visit_window(
+        &self,
+        mut window: Vec<u8>,
+        count: usize,
+        mut visit: impl FnMut(usize, &mut Vec<String>) -> AppResult<bool>,
+    ) -> AppResult<bool> {
+        // The file BOM was already skipped while indexing. A U+FEFF at
+        // the start of a window is cell text, so shield it from csv's own
+        // BOM removal by prefixing a skipped empty line.
+        if window.starts_with(b"\xEF\xBB\xBF") {
+            window.insert(0, b'\n');
+        }
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(self.delimiter)
             .has_headers(false)
             .flexible(true)
             .from_reader(window.as_slice());
-        let mut out: Vec<Vec<String>> = Vec::with_capacity(end - start);
+        let mut row: Vec<String> = Vec::new();
+        let mut read = 0;
         let mut record = csv::ByteRecord::new();
         while reader.read_byte_record(&mut record)? {
-            let mut row: Vec<String> = record
-                .iter()
-                .map(|field| String::from_utf8_lossy(field).into_owned())
-                .collect();
-            row.resize(self.n_cols, String::new());
-            out.push(row);
+            if read >= count || record.len() > self.n_cols {
+                return Err(AppError::Other(
+                    "the source file changed on disk; reload the document".into(),
+                ));
+            }
+            for cell in &mut row {
+                cell.clear();
+            }
+            row.resize_with(self.n_cols, String::new);
+            for (cell, field) in row.iter_mut().zip(record.iter()) {
+                match String::from_utf8_lossy(field) {
+                    Cow::Borrowed(text) => cell.push_str(text),
+                    Cow::Owned(text) => *cell = text,
+                }
+            }
+            if !visit(read, &mut row)? {
+                return Ok(false);
+            }
+            read += 1;
         }
-        if out.len() != end - start {
+        if read != count {
             return Err(AppError::Other(
                 "the source file changed on disk; reload the document".into(),
             ));
         }
-        Ok(out)
+        Ok(true)
+    }
+
+    fn visit_block(
+        &self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &mut Vec<String>) -> AppResult<bool>,
+    ) -> AppResult<bool> {
+        let mut window = Vec::new();
+        self.read_run(&mut self.open_checked()?, start, end, &mut window)?;
+        self.visit_window(window, end - start, |i, row| f(start + i, row))
     }
 
     /// Visit data rows `[range)` in order, in bounded blocks. The callback's
@@ -674,51 +760,112 @@ impl IndexHandle {
         let end = range.end.min(self.n_data_records());
         let mut start = range.start.min(end);
         while start < end {
-            let block_end = (start + VISIT_BLOCK).min(end);
-            let rows = self.read_records(start, block_end)?;
-            for (i, row) in rows.iter().enumerate() {
-                if !f(start + i, row)? {
-                    return Ok(());
-                }
+            let block_end = self.visit_end(start, end);
+            if !self.visit_block(start, block_end, |i, row| f(i, row))? {
+                return Ok(());
             }
             start = block_end;
         }
         Ok(())
     }
 
+    /// Coalesce disk reads but compact away the gaps before parsing. Whole
+    /// records retain their original terminators. Sorting and deduplicating
+    /// also keeps a possibly unterminated last record at the very end.
+    fn selected_window(&self, sorted: &[usize]) -> AppResult<Vec<u8>> {
+        let mut file = self.open_checked()?;
+        let mut window = Vec::new();
+        let mut run_start = 0;
+        while run_start < sorted.len() {
+            let mut run_end = run_start;
+            let lo = sorted[run_start];
+            let stop = self.visit_end(lo, sorted[sorted.len() - 1] + 1);
+            while run_end + 1 < sorted.len()
+                && sorted[run_end + 1] < stop
+                && sorted[run_end + 1] - sorted[run_end] <= COALESCE_GAP
+            {
+                run_end += 1;
+            }
+            let hi = sorted[run_end];
+            let base = window.len();
+            self.read_run(&mut file, lo, hi + 1, &mut window)?;
+            if hi - lo != run_end - run_start {
+                let offset = self.data_offset(lo);
+                let mut write = base;
+                for &row in &sorted[run_start..=run_end] {
+                    let start = base + (self.data_offset(row) - offset) as usize;
+                    let end = base + (self.data_offset(row + 1) - offset) as usize;
+                    window.copy_within(start..end, write);
+                    write += end - start;
+                }
+                window.truncate(write);
+            }
+            run_start = run_end + 1;
+        }
+        // One file handle serves the entire selection. Check for a rewrite
+        // or path replacement during the reads before exposing any rows.
+        if self.source_check.is_some() {
+            self.check_version(&self.data_path.metadata()?)?;
+        }
+        Ok(window)
+    }
+
     /// Visit specific data rows in CALLER order, chunked and coalesced so
     /// nearby indices share one contiguous read.
     pub fn visit_at(
         &self,
-        indices: &[usize],
+        mut indices: &[usize],
         f: &mut dyn FnMut(usize, &[String]) -> AppResult<bool>,
     ) -> AppResult<()> {
         let n = self.n_data_records();
-        for chunk in indices.chunks(VISIT_BLOCK) {
-            if let Some(&bad) = chunk.iter().find(|&&i| i >= n) {
-                return Err(AppError::invalid(format!("row {bad} is out of range")));
+        // Normal grid pages are contiguous. Keep the bounded sequential
+        // reader's fast path, but never clamp an invalid requested index.
+        if let (Some(&first), Some(&last)) = (indices.first(), indices.last()) {
+            if indices.len() <= VISIT_BLOCK
+                && last < n
+                && indices
+                    .windows(2)
+                    .all(|p| p[0].checked_add(1) == Some(p[1]))
+            {
+                return self.visit(first..last + 1, f);
             }
-            // Fetch each distinct row once, reading coalesced runs.
+        }
+        while !indices.is_empty() {
+            // The selected rows stay in memory until we can emit them in
+            // caller order. Budget that storage separately from each run.
+            let mut bytes = 0u64;
+            let mut count = 0;
+            for &i in indices.iter().take(VISIT_BLOCK) {
+                if i >= n {
+                    return Err(AppError::invalid(format!("row {i} is out of range")));
+                }
+                let row = i + self.first_data;
+                bytes = bytes.saturating_add(self.window_bytes(row, row + 1));
+                if count > 0 && bytes > VISIT_BYTES {
+                    break;
+                }
+                count += 1;
+            }
+            let (chunk, rest) = indices.split_at(count);
+            indices = rest;
+            // An ordered filter result can be streamed with no row cache.
+            if chunk.windows(2).all(|pair| pair[0] < pair[1]) {
+                let window = self.selected_window(chunk)?;
+                if !self.visit_window(window, chunk.len(), |i, row| f(chunk[i], row))? {
+                    return Ok(());
+                }
+                continue;
+            }
+            // For an arbitrary ordering, decode each distinct row once.
             let mut sorted: Vec<usize> = chunk.to_vec();
             sorted.sort_unstable();
             sorted.dedup();
             let mut fetched: HashMap<usize, Vec<String>> = HashMap::with_capacity(sorted.len());
-            let mut run_start = 0usize;
-            while run_start < sorted.len() {
-                let mut run_end = run_start;
-                while run_end + 1 < sorted.len()
-                    && sorted[run_end + 1] - sorted[run_end] <= COALESCE_GAP
-                {
-                    run_end += 1;
-                }
-                let lo = sorted[run_start];
-                let hi = sorted[run_end];
-                let rows = self.read_records(lo, hi + 1)?;
-                for &want in &sorted[run_start..=run_end] {
-                    fetched.insert(want, rows[want - lo].clone());
-                }
-                run_start = run_end + 1;
-            }
+            let window = self.selected_window(&sorted)?;
+            self.visit_window(window, sorted.len(), |i, row| {
+                fetched.insert(sorted[i], std::mem::take(row));
+                Ok(true)
+            })?;
             for &i in chunk {
                 let row = fetched.get(&i).expect("fetched above");
                 if !f(i, row)? {
@@ -747,30 +894,22 @@ pub struct OpenEstimate {
 /// Sample the head of `path` and extrapolate the in-memory cost of opening it
 /// editable. Over the thresholds, the open flow asks the user to choose.
 pub fn estimate(path: &Path) -> AppResult<OpenEstimate> {
-    let mut file = File::open(path)?;
+    let file = util::regular_file(path)?;
     let file_size = file.metadata()?.len();
 
-    let mut probe = vec![0u8; PROBE_BYTES];
-    let mut len = 0usize;
-    while len < probe.len() {
-        let n = file.read(&mut probe[len..])?;
-        if n == 0 {
-            break;
-        }
-        len += n;
-    }
-    probe.truncate(len);
-
-    let (enc, _) = encoding::detect(&probe);
+    let probe = read_probe(file, file_size, PROBE_BYTES)?;
+    let len = probe.len();
+    let (enc, _) = encoding::detect_sample(&probe, len as u64 == file_size);
     let (text, _) = encoding::decode(&probe, enc);
     let delim = delimiter::detect(&text);
 
     let mut scanner = Scanner::new(delim, 0);
+    scanner.probe_only = true;
     scanner.feed(text.as_bytes());
-    let (offsets, _, _, _, max_fields) = scanner.finish();
-    let sampled_fields = max_fields.max(1);
+    scanner.flush_tail();
+    let sampled_fields = scanner.max_fields.max(1);
     // Drop the (possibly truncated) final sample record from the average.
-    let complete_records = offsets.len().saturating_sub(1).max(1);
+    let complete_records = scanner.records.saturating_sub(1).max(1);
 
     let decoded_ratio = if len == 0 {
         1.0
@@ -800,7 +939,7 @@ pub fn estimate(path: &Path) -> AppResult<OpenEstimate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::{parse, ParseSettings};
+    use crate::parse::{parse, ParseSettings, RaggedSample};
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1004,10 +1143,65 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_boundary_splitting_a_utf8_character_does_not_change_the_encoding() {
+        let mut text = "id\n".to_string();
+        text.push_str(&"a".repeat(64 * 1024 - text.len() - 1));
+        text.push_str("é\n");
+        let (indexed, root) = build(text.as_bytes(), 64 * 1024);
+        assert_eq!(indexed.encoding_name, "UTF-8");
+        assert!(indexed.handle.read_records(0, 1).unwrap()[0][0].ends_with('é'));
+        drop(indexed);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn encoding_override_matches_editable_parse_even_with_an_unrelated_bom() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = b"\xEF\xBB\xBFa,b\n1,\xE9\n";
+        let source = write_source(root.path(), bytes);
+        let encoding = Some(encoding_rs::WINDOWS_1252);
+        let indexed = build_index(
+            &source,
+            root.path(),
+            &IndexSettings {
+                encoding,
+                has_header_row: Some(true),
+                ..Default::default()
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let parsed = parse(
+            bytes,
+            &ParseSettings {
+                encoding,
+                delimiter: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(indexed.headers, parsed.records[0]);
+        assert_eq!(
+            indexed.handle.read_records(0, 1).unwrap()[0],
+            parsed.records[1]
+        );
+    }
+
+    #[test]
+    fn row_text_is_unchanged_when_a_window_starts_with_a_bom_character() {
+        let bytes = "id\nbefore\n\u{feff}value\n".as_bytes();
+        let (indexed, root) = build(bytes, 1024);
+        let together = indexed.handle.read_records(0, 2).unwrap();
+        let alone = indexed.handle.read_records(1, 2).unwrap();
+        assert_eq!(alone[0], together[1]);
+        drop(indexed);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn invalid_utf8_is_flagged_and_read_lossily() {
         // Force UTF-8 (like parse.rs's equivalent test): 0xFF is invalid, so
         // the damage flag must be set and reads must substitute U+FFFD.
-        let src = b"a,b\n\xFFbad,2\n";
+        let src = b"a,b\nfirst-field,1\n\xFFbad,2\nok,3\n";
         let root = temp_root("damage");
         let source = write_source(&root, src);
         let indexed = build_index(
@@ -1022,10 +1216,153 @@ mod tests {
         .unwrap();
         assert!(indexed.import.had_decode_errors);
         assert!(!indexed.handle.has_cache_dir(), "UTF-8 stays direct");
-        let rows = indexed.handle.read_records(0, 1).unwrap();
-        assert!(rows[0][0].contains('\u{FFFD}'));
+        let rows = indexed.handle.read_records(0, 3).unwrap();
+        assert_eq!(rows[1][0], "\u{FFFD}bad");
+        let mut buffers = Vec::new();
+        indexed
+            .handle
+            .visit(0..3, &mut |i, row| {
+                assert_eq!(row, rows[i]);
+                buffers.push(row[0].as_ptr());
+                Ok(true)
+            })
+            .unwrap();
+        // The replacement text owns a new allocation. Adopt it and reuse
+        // it for the next valid cell instead of copying the expanded text.
+        assert_ne!(buffers[0], buffers[1]);
+        assert_eq!(buffers[1], buffers[2]);
         drop(indexed);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn utf8_validation_matches_one_shot_at_every_chunk_boundary() {
+        for data in [
+            "city\n東京🍊é\n".as_bytes(),
+            b"city\n\xF0\x9F\x8D",
+            b"city\n\xE2\x82x",
+            b"\x80",
+        ] {
+            for size in 1..=data.len() {
+                let mut checker = Utf8Checker::default();
+                for part in data.chunks(size) {
+                    checker.feed(part);
+                }
+                assert_eq!(checker.finish(), std::str::from_utf8(data).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_probes_detect_data_even_when_the_reported_size_is_zero() {
+        let mut file = b"\xEF\xBB\xBFid\tname\0tail".as_slice();
+        let probe = read_probe(&mut file, 0, 11).unwrap();
+        assert_eq!(probe, b"\xEF\xBB\xBFid\tname\0");
+        assert_eq!(file, b"tail");
+        assert!(read_probe(&[][..], 0, PROBE_BYTES).unwrap().is_empty());
+    }
+
+    #[test]
+    fn probe_counts_without_retaining_an_index_or_losing_the_last_row() {
+        let text = format!(
+            "id,qty\r\n{}\"line\nbreak\",2,last",
+            "1,2\n".repeat(200_000)
+        );
+        let mut probe = Scanner::new(b',', 0);
+        probe.probe_only = true;
+        probe.feed(text.as_bytes());
+        probe.flush_tail();
+        assert_eq!((probe.records, probe.max_fields), (200_002, 3));
+        assert_eq!(probe.offsets.capacity(), 0);
+    }
+
+    #[test]
+    fn direct_reads_require_the_reported_size_to_cover_the_index() {
+        let (mut indexed, root) = build(b"id\n1\n2\n", 1024);
+        // Simulate a file returning more bytes than its metadata reports.
+        // Even a read inside the advertised range must reject that index.
+        indexed.handle.data_len += 1;
+        let err = indexed.handle.read_records(0, 1).unwrap_err();
+        assert!(err.to_string().contains("changed"));
+        drop(indexed);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_windows_are_rejected_before_allocating_or_reading() {
+        let (mut indexed, root) = build(b"id\n1\n", 1024);
+        // Simulate a huge padded record without a multi-gigabyte fixture.
+        indexed.handle.n_cols = MEMORY_DECISION_THRESHOLD as usize / size_of::<String>();
+        assert!(matches!(
+            indexed.handle.read_records(0, 1),
+            Err(AppError::InvalidArg(_))
+        ));
+        drop(indexed);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_wide_header_limits_sequential_and_sparse_read_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let cols = VISIT_BYTES as usize / (64 * size_of::<String>()) + 1;
+        let mut data = format!("id{}\n", ",".repeat(cols - 1));
+        for i in 0..64 {
+            data.push_str(&format!("{i}\n"));
+        }
+        let indexed = build_index(
+            &write_source(root.path(), data.as_bytes()),
+            root.path(),
+            &IndexSettings {
+                delimiter: Some(b','),
+                has_header_row: Some(true),
+                ..Default::default()
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let handle = indexed.handle;
+        let end = handle.visit_end(0, 64);
+        assert!((1..64).contains(&end));
+        assert!(handle.window_bytes(1, end + 1) <= VISIT_BYTES);
+        let mut seen = Vec::new();
+        handle
+            .visit(0..64, &mut |i, row| {
+                assert_eq!(row.len(), cols);
+                assert_eq!(row[0], i.to_string());
+                seen.push(i);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(seen, (0..64).collect::<Vec<_>>());
+        seen.clear();
+        handle
+            .visit_at(&[63, 0, 63, 1], &mut |i, row| {
+                assert_eq!(row[0], i.to_string());
+                seen.push(i);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(seen, [63, 0, 63, 1]);
+    }
+
+    #[test]
+    fn probing_and_indexing_reject_non_regular_files() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            estimate(root.path()),
+            Err(AppError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            build_index(
+                root.path(),
+                root.path(),
+                &IndexSettings::default(),
+                &mut |_| Ok(())
+            ),
+            Err(AppError::InvalidArg(_))
+        ));
+        #[cfg(unix)]
+        assert!(estimate(Path::new("/dev/null")).is_err());
     }
 
     #[test]
@@ -1043,6 +1380,7 @@ mod tests {
         let tail = indexed.handle.read_records(498, 600).unwrap();
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[1], vec!["row-499"]);
+        assert_eq!(indexed.handle.read_records(498, usize::MAX).unwrap(), tail);
         drop(indexed);
         let _ = fs::remove_dir_all(root);
     }
@@ -1099,12 +1437,119 @@ mod tests {
             seen,
             want.iter().map(|&i| (i, i.to_string())).collect::<Vec<_>>()
         );
-        assert!(indexed
+        seen.clear();
+        indexed
             .handle
-            .visit_at(&[300], &mut |_, _| Ok(true))
-            .is_err());
+            .visit_at(&[297, 298, 299], &mut |i, row| {
+                seen.push((i, row[0].clone()));
+                Ok(i < 298)
+            })
+            .unwrap();
+        assert_eq!(seen, [(297, "297".into()), (298, "298".into())]);
+        for invalid in [&[300][..], &[299, 300], &[usize::MAX, 0]] {
+            assert!(indexed
+                .handle
+                .visit_at(invalid, &mut |_, _| panic!("unexpected row"))
+                .is_err());
+        }
         drop(indexed);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn visits_reuse_cell_buffers_and_clear_missing_fields() {
+        let (indexed, root) = build(b"id,lot\nabc,123\ndef\nghi,789\n", 3);
+        let mut first = None;
+        indexed
+            .handle
+            .visit(0..3, &mut |i, row| {
+                let ptr = row[0].as_ptr();
+                assert_eq!(*first.get_or_insert(ptr), ptr);
+                assert_eq!(row[1], ["123", "", "789"][i]);
+                Ok(true)
+            })
+            .unwrap();
+        drop(indexed);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sparse_visits_preserve_record_boundaries_order_and_early_stop() {
+        let mut text = String::from("id\tname\tqty\r\n");
+        for i in 0..260 {
+            match i {
+                1 | 140 => text.push_str("\u{feff}id\tbom\t4\r\n"),
+                259 => text.push_str("259\tlast\t1"),
+                _ if i % 3 == 0 => text.push_str(&format!("{i}\t\"one\n\"\"two\"\"\"\t3\r\n\r\n")),
+                _ => text.push_str(&format!("{i}\tshort\r\n")),
+            }
+        }
+        let (indexed, root) = build(text.as_bytes(), 7);
+        let parsed = parse(text.as_bytes(), &ParseSettings::default()).unwrap();
+        for indices in [[1, 3, 4, 68, 140, 141, 259], [259, 140, 3, 140, 1, 259, 68]] {
+            let mut seen = Vec::new();
+            indexed
+                .handle
+                .visit_at(&indices, &mut |i, row| {
+                    assert_eq!(row, parsed.records[i + 1]);
+                    seen.push(i);
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(seen, indices);
+            seen.clear();
+            indexed
+                .handle
+                .visit_at(&indices, &mut |i, _| {
+                    seen.push(i);
+                    Ok(false)
+                })
+                .unwrap();
+            assert_eq!(seen, indices[..1]);
+            assert!(matches!(
+                indexed
+                    .handle
+                    .visit_at(&indices, &mut |_, _| Err(AppError::Cancelled)),
+                Err(AppError::Cancelled)
+            ));
+        }
+        drop(indexed);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_rewrite_during_the_scan_invalidates_the_index() {
+        let root = tempfile::tempdir().unwrap();
+        let source = write_source(root.path(), b"id\none\ntwo\n");
+        let mut changed = false;
+        let result = build_index(&source, root.path(), &IndexSettings::default(), &mut |_| {
+            if !changed {
+                fs::write(&source, b"id\none\ntwo\nthree\n")?;
+                changed = true;
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn sparse_reads_detect_source_changes_between_batches() {
+        let root = tempfile::tempdir().unwrap();
+        let text = format!("id\n{}", "1\n".repeat(VISIT_BLOCK + 1));
+        let path = write_source(root.path(), text.as_bytes());
+        let indexed = build_index(&path, root.path(), &IndexSettings::default(), &mut |_| {
+            Ok(())
+        })
+        .unwrap();
+        let rows: Vec<_> = (0..=VISIT_BLOCK).collect();
+        let result = indexed.handle.visit_at(&rows, &mut |i, _| {
+            if i == 0 {
+                fs::write(&path, "id\n2\n")?;
+            }
+            assert!(i < VISIT_BLOCK);
+            Ok(true)
+        });
+        assert!(result.unwrap_err().to_string().contains("changed"));
     }
 
     #[test]
@@ -1212,9 +1657,18 @@ mod tests {
         // Live: a guard currently holds its lock.
         let live = IndexDirGuard::create(&indexes).unwrap();
 
+        // A directory we did not create and an in-progress cache whose lock
+        // file has not been created yet must both survive the startup sweep.
+        let unrelated = indexes.join("unrelated");
+        let starting = indexes.join("idx-starting");
+        fs::create_dir(&unrelated).unwrap();
+        fs::create_dir(&starting).unwrap();
+        fs::write(unrelated.join("lock"), b"").unwrap();
+
         sweep_stale(&indexes);
         assert!(!stale.exists(), "stale dir removed");
         assert!(live.dir.is_dir(), "live dir kept");
+        assert!(unrelated.is_dir() && starting.is_dir());
         drop(live);
         let _ = fs::remove_dir_all(root);
     }

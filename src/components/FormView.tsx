@@ -141,6 +141,7 @@ export function FormView() {
   const [gotoInput, setGotoInput] = useState("");
   // The pending navigation target awaiting an unsaved-draft decision.
   const [pendingNav, setPendingNav] = useState<number | null>(null);
+  const [savingRecords, setSavingRecords] = useState<string[]>([]);
 
   const docId = meta?.id ?? null;
   const revision = meta?.revision;
@@ -162,7 +163,16 @@ export function FormView() {
   // stale and the form must NOT render its editable fields or commit against it
   // (that would write the draft onto the previous record — the P1 bug).
   const viewTarget = docId != null ? recordViewToken(docId, row) : null;
-  const current = recordViewCurrent(viewToken, viewTarget);
+  const current = recordViewCurrent(viewToken, viewTarget) && view?.revision === revision;
+  // Allow typing, but do not send another write with the old revision or
+  // navigate away until the previous write and its baseline refresh settle.
+  const saving = viewTarget != null && savingRecords.includes(viewTarget);
+  const waiting = saving || !current;
+
+  // Only the record that requested navigation can resolve its draft prompt.
+  useEffect(() => {
+    setPendingNav(null);
+  }, [viewTarget]);
 
   // The resolved F40 annotation for the record on show (matched entries are
   // keyed by absolute row — the same coordinate `fetch_record` reads at). Drives
@@ -174,7 +184,7 @@ export function FormView() {
 
   // ---- fetch the record whenever the doc, row or revision moves -------------
   useEffect(() => {
-    if (!open || docId == null) return;
+    if (!open || docId == null || saving) return;
     // A filter applied while the form is open can shrink the view under the
     // remembered row; re-clamp (which resets any now-orphaned draft) or, when
     // nothing is visible, drop the view rather than fetch an out-of-range row.
@@ -202,13 +212,11 @@ export function FormView() {
         // A draft started at an earlier revision may have been remapped by a
         // filter/sort/data change under it — discard it rather than risk the
         // edit landing on a different absolute row.
-        if (
-          draftRevision != null &&
-          draftRevision !== v.revision &&
-          isDraftDirty(v.fields, draft)
-        ) {
+        if (draftRevision != null && draftRevision !== v.revision) {
           clearDraft();
-          setNotice("The document changed — the unsaved draft was discarded.");
+          if (isDraftDirty(v.fields, draft)) {
+            setNotice("The document changed — the unsaved draft was discarded.");
+          }
         }
       })
       .catch((e) => !cancelled && setError(String(e)));
@@ -221,7 +229,7 @@ export function FormView() {
     // schema/dictionary revisions catch metadata-only edits (declared type,
     // format, dictionary label) that repaint fields without moving the revision.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, docId, row, revision, dataVersion, schemaRevision, dictionaryRevision]);
+  }, [open, docId, row, revision, dataVersion, schemaRevision, dictionaryRevision, saving]);
 
   // ---- pre-check the draft (debounced) --------------------------------------
   useEffect(() => {
@@ -259,11 +267,11 @@ export function FormView() {
   const visibleLen = view?.visibleLen ?? meta?.rowCount ?? 0;
   const blocked = saveBlocked(validation);
 
-  const commit = useCallback(async (): Promise<boolean> => {
+  const commit = useCallback(async (): Promise<boolean | null> => {
     // `current` gates the write: if the loaded view is stale (a navigation or
     // tab switch is mid-refetch), refuse rather than commit `view.displayRow` —
     // which is still the PREVIOUS record — under a revision that may coincide.
-    if (!view || blocked || !current) return false;
+    if (!view || !viewTarget || blocked || !current || waiting) return false;
     const edits = changedFields(view.fields, draft);
     if (edits.length === 0) return true;
     // Guard the commit with the revision the fields were READ at (view.revision).
@@ -271,32 +279,40 @@ export function FormView() {
     // remap which absolute row this display index points at), the backend
     // rejects the save and the draft is discarded rather than written onto the
     // wrong row — surface the same notice as the reactive refetch path.
-    const result = await saveDraft(view.displayRow, edits, view.revision);
+    setSavingRecords((records) => [...records, viewTarget]);
+    const result = await saveDraft(view.displayRow, edits, view.revision).finally(() =>
+      setSavingRecords((records) => records.filter((target) => target !== viewTarget)),
+    );
+    const state = useStore.getState();
+    if (state.activeId !== docId || state.record.row !== row) return null;
+    // A new keystroke while saving cancels the old navigation request.
+    if (state.record.draft !== draft && state.record.draftRevision != null) return null;
     if (result === "stale") {
       setNotice("The document changed — the unsaved draft was discarded.");
       return false;
     }
     return result === "saved" || result === "noop";
-  }, [view, blocked, current, draft, saveDraft]);
+  }, [view, viewTarget, blocked, current, waiting, draft, saveDraft, docId, row]);
 
   // Navigate to a visible record, honouring the unsaved-draft preference.
   const navigate = useCallback(
     async (target: number | null) => {
-      if (target === null || target === row) return;
+      if (target === null || target === row || waiting) return;
       setNotice(null);
       if (!dirty) {
         setRow(target);
         return;
       }
       if (autoSave && !blocked) {
-        if (await commit()) setRow(target);
-        else setPendingNav(target); // save failed → let the user decide
+        const saved = await commit();
+        if (saved) setRow(target);
+        else if (saved === false) setPendingNav(target); // save failed → let the user decide
         return;
       }
       // Preference off (or a strict-invalid draft can't auto-save) → prompt.
       setPendingNav(target);
     },
-    [row, dirty, autoSave, blocked, commit, setRow],
+    [row, dirty, autoSave, blocked, commit, setRow, waiting],
   );
 
   if (!meta || !open) return null;
@@ -351,7 +367,7 @@ export function FormView() {
       <div className="flex shrink-0 items-center gap-1.5 border-b border-zinc-100 px-3 py-2 dark:border-zinc-800/60">
         <button
           title="Previous record"
-          disabled={stepRecord(row, -1, visibleLen) === null}
+          disabled={waiting || stepRecord(row, -1, visibleLen) === null}
           onClick={() => void navigate(stepRecord(row, -1, visibleLen))}
           className="rounded border border-zinc-300 p-1 text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
         >
@@ -359,7 +375,7 @@ export function FormView() {
         </button>
         <button
           title="Next record"
-          disabled={stepRecord(row, 1, visibleLen) === null}
+          disabled={waiting || stepRecord(row, 1, visibleLen) === null}
           onClick={() => void navigate(stepRecord(row, 1, visibleLen))}
           className="rounded border border-zinc-300 p-1 text-zinc-600 hover:bg-zinc-100 disabled:opacity-30 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
         >
@@ -380,6 +396,7 @@ export function FormView() {
         >
           <input
             value={gotoInput}
+            disabled={waiting}
             onChange={(e) => setGotoInput(e.target.value)}
             placeholder="Go to #"
             inputMode="numeric"
@@ -445,7 +462,9 @@ export function FormView() {
                       readOnly={readOnly}
                       verdict={validation?.fields.find((f) => f.col === field.col) ?? null}
                       hasNote={cellNotes.has(field.columnId)}
-                      onEdit={(value) => setDraftField(field.col, value)}
+                      onEdit={(value) =>
+                        setDraftField(field.col, value, waiting ? undefined : field.raw)
+                      }
                       onCopy={() => void writeText(fieldValue(field, draft)).catch(() => undefined)}
                       onJump={() => jumpToColumn(field.col)}
                       onNote={() =>
@@ -493,7 +512,7 @@ export function FormView() {
           <div className="flex items-center gap-2">
             <button
               onClick={() => void commit()}
-              disabled={!dirty || blocked || !current}
+              disabled={!dirty || blocked || !current || waiting}
               className="flex-1 rounded bg-violet-600 px-2 py-1.5 font-medium text-white hover:bg-violet-500 disabled:opacity-40"
             >
               Save draft
@@ -503,7 +522,7 @@ export function FormView() {
                 clearDraft();
                 setNotice(null);
               }}
-              disabled={!dirty}
+              disabled={!dirty || waiting}
               className="rounded border border-zinc-300 px-2 py-1.5 text-zinc-600 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
             >
               Discard

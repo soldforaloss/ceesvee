@@ -4,6 +4,7 @@ import type { ChangeSummary } from "../types";
 
 export const CHANGE_KIND_LABELS: Record<string, string> = {
   cellEdits: "Cell edits",
+  headerMode: "Change header row",
   insertRows: "Insert rows",
   deleteRows: "Delete rows",
   moveRow: "Move row",
@@ -14,6 +15,7 @@ export const CHANGE_KIND_LABELS: Record<string, string> = {
   sortRows: "Sort rows",
   composite: "Combined operation",
   revert: "Revert",
+  undoSaved: "Undid saved changes",
 };
 
 export function changeKindLabel(kind: string): string {

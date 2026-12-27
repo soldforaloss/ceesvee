@@ -27,6 +27,15 @@ describe("duplicate / conflicting path detection (mirrors the engine)", () => {
     expect(findPathConflict(["addr.city", "addr.zip", "id"], true)).toBeNull();
   });
 
+  it("rejects excessive nesting only when rebuilding objects", () => {
+    const header = "key.".repeat(126) + "value";
+    expect(findPathConflict([header], false)).toBeNull();
+    expect(findPathConflict(["key.".repeat(125) + "value"], true)).toBeNull();
+    const { rows, conflict } = buildRebuildMapping(["id", header], true);
+    expect(conflict?.kind).toBe("depth");
+    expect(rows.map((r) => r.conflict)).toEqual([false, true]);
+  });
+
   it("rejects two columns rebuilding to the same path", () => {
     const conflict = findPathConflict(["a.b", "a.b"], true);
     expect(conflict?.kind).toBe("duplicate");

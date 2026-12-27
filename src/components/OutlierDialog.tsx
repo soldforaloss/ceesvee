@@ -1,6 +1,6 @@
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { actionAvailable, parseAllowedValues } from "../lib/outliers";
 import * as api from "../lib/tauri";
@@ -42,7 +42,7 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
   const loadCached = useStore((s) => s.loadCachedOutlierReport);
   const applyFilter = useStore((s) => s.applyOutlierFilter);
   const jumpToCell = useStore((s) => s.jumpToCell);
-  const refresh = useStore((s) => s.refreshActiveDoc);
+  const applyUpdate = useStore((s) => s.applyDocumentUpdate);
   const clearReport = useStore((s) => s.clearOutlierReport);
 
   const [column, setColumn] = useState(0);
@@ -61,18 +61,29 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
     action: OutlierAction;
     data: OutlierActionPreview;
   } | null>(null);
+  const previewRequest = useRef(0);
+  const mounted = useRef(false);
   const [working, setWorking] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
+    mounted.current = true;
     void loadCached();
+    return () => {
+      mounted.current = false;
+    };
   }, [loadCached]);
 
   const { report, spec, scanJobId, processed, total, error } = outlier;
   const scanning = scanJobId != null;
 
+  useEffect(() => {
+    previewRequest.current += 1;
+    setActionPreview(null);
+  }, [meta?.id, meta?.revision, report, spec]);
+
   if (!meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
   const stale = report !== null && report.revision !== meta.revision;
   const headers = meta.headers.map((h, i) => h || `Column ${i + 1}`);
   const reportMethod = spec?.method.type ?? method;
@@ -113,31 +124,39 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
     setWorking(true);
     const ok = await applyFilter();
     setWorking(false);
-    if (ok) onClose();
+    if (ok && mounted.current) onClose();
   };
 
   const previewAction = async (action: OutlierAction) => {
-    if (!spec || !report) return;
+    if (!spec || !report || stale || readOnly) return;
+    const request = ++previewRequest.current;
+    setActionPreview(null);
     setActionError(null);
     try {
       const data = await api.previewOutlierAction(meta.id, spec, action, report.revision);
-      setActionPreview({ action, data });
+      if (previewRequest.current === request) setActionPreview({ action, data });
     } catch (e) {
-      setActionError(String(e));
+      if (previewRequest.current === request) setActionError(String(e));
     }
   };
 
   const confirmAction = async () => {
-    if (!spec || !report || !actionPreview) return;
+    if (!spec || !report || !actionPreview || stale || readOnly) return;
     setWorking(true);
     setActionError(null);
     try {
-      await api.applyOutlierAction(meta.id, spec, actionPreview.action, report.revision);
-      await refresh();
+      const updated = await api.applyOutlierAction(
+        meta.id,
+        spec,
+        actionPreview.action,
+        report.revision,
+      );
+      if (!applyUpdate(meta, updated) || useStore.getState().outlier.report !== report) return;
       clearReport();
       setActionPreview(null);
     } catch (e) {
-      setActionError(String(e));
+      if (mounted.current && useStore.getState().activeId === meta.id) setActionError(String(e));
+      else useStore.getState().setError(String(e));
     } finally {
       setWorking(false);
     }
@@ -313,7 +332,7 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
         <div className="flex items-center gap-3">
           <button
             onClick={runScan}
-            disabled={scanning}
+            disabled={scanning || working}
             className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
           >
             {scanning ? "Scanning…" : "Find outliers"}
@@ -334,6 +353,7 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
           )}
           {report && !scanning && (
             <span className="text-xs text-zinc-500 dark:text-zinc-400">
+              {spec && `${headers[spec.column]} · ${METHOD_LABELS[spec.method.type]} · `}
               {report.flagged.toLocaleString()} flagged of {report.considered.toLocaleString()}{" "}
               considered
               {report.blanks > 0 && ` · ${report.blanks.toLocaleString()} blank`}
@@ -364,7 +384,7 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
                   key={a}
                   onClick={() => void previewAction(a)}
                   disabled={working || readOnly}
-                  title={readOnly ? "Read-only (indexed) document" : undefined}
+                  title={readOnly ? "Read-only document" : undefined}
                   className={chipBtn}
                 >
                   {ACTION_LABELS[a]}…
@@ -373,7 +393,7 @@ export function OutlierDialog({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        {actionPreview && (
+        {actionPreview && report && !stale && !readOnly && (
           <div className="rounded bg-zinc-50 p-2 text-xs dark:bg-zinc-900">
             <p className="font-medium">
               {ACTION_LABELS[actionPreview.action]} —{" "}

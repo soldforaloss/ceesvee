@@ -24,15 +24,18 @@ export function DedupDialog({
   const filterToDuplicates = useStore((s) => s.filterToDuplicates);
   const applyDedup = useStore((s) => s.applyDedup);
 
-  const [keyColumns, setKeyColumns] = useState<number[]>([]);
-  const [trim, setTrim] = useState(true);
-  const [caseInsensitive, setCaseInsensitive] = useState(false);
-  const [collapseWhitespace, setCollapseWhitespace] = useState(false);
-  const [blankKeysEqual, setBlankKeysEqual] = useState(true);
-  const [excludeBlankKeys, setExcludeBlankKeys] = useState(false);
-  const [scopeVisible, setScopeVisible] = useState(false);
+  const { report, scanJobId, scan } = dedup;
+  const [keyColumns, setKeyColumns] = useState<number[]>(scan?.spec.keyColumns ?? []);
+  const [trim, setTrim] = useState(scan?.spec.trim ?? true);
+  const [caseInsensitive, setCaseInsensitive] = useState(scan?.spec.caseInsensitive ?? false);
+  const [collapseWhitespace, setCollapseWhitespace] = useState(
+    scan?.spec.collapseWhitespace ?? false,
+  );
+  const [blankKeysEqual, setBlankKeysEqual] = useState(scan?.spec.blankKeysEqual ?? true);
+  const [excludeBlankKeys, setExcludeBlankKeys] = useState(scan?.spec.excludeBlankKeys ?? false);
+  const [scopeVisible, setScopeVisible] = useState(scan?.scope.type === "visibleRows");
   const [keep, setKeep] = useState<DuplicateKeepStrategy>("first");
-  const [working, setWorking] = useState(false);
+  const [working, setWorking] = useState<"starting" | "filtering" | "removing" | null>(null);
 
   if (!meta) return null;
 
@@ -44,31 +47,45 @@ export function DedupDialog({
     blankKeysEqual,
     excludeBlankKeys,
   };
-  const scope: ExportScope = scopeVisible ? { type: "visibleRows" } : { type: "all" };
-  const { report, scanJobId } = dedup;
+  const scope: ExportScope =
+    meta.filtered && scopeVisible ? { type: "visibleRows" } : { type: "all" };
   const scanning = scanJobId != null;
   const percent =
     scanning && dedup.total
       ? Math.min(100, Math.round((dedup.processed / dedup.total) * 100))
       : null;
-  const stale = report !== null && report.revision !== meta.revision;
+  const stale =
+    report !== null &&
+    (report.revision !== meta.revision ||
+      scan?.scope.type !== scope.type ||
+      JSON.stringify(scan.spec) !== JSON.stringify(spec));
   const canAct = report !== null && !stale && !scanning && !working;
 
-  const doFilter = async () => {
-    await filterToDuplicates(spec, scope);
-    onClose();
+  const doScan = async () => {
+    setWorking("starting");
+    await startScan(spec, scope);
+    setWorking(null);
   };
 
-  const doExport = async () => {
-    await filterToDuplicates(spec, scope);
-    onExportDuplicates();
+  const doFilter = async (exportRows: boolean) => {
+    if (!scan || !canAct) return;
+    setWorking("filtering");
+    const ok = await filterToDuplicates(scan.spec, scan.scope);
+    setWorking(null);
+    if (!ok) return;
+    if (exportRows) {
+      useStore.getState().setExportPreferredScope("visibleRows");
+      onExportDuplicates();
+    } else {
+      onClose();
+    }
   };
 
   const doRemove = async () => {
-    if (!report) return;
-    setWorking(true);
-    const ok = await applyDedup(spec, scope, keep, report.revision);
-    setWorking(false);
+    if (!scan || !report || !canAct) return;
+    setWorking("removing");
+    const ok = await applyDedup(scan.spec, scan.scope, keep, report.revision);
+    setWorking(null);
     if (ok) onClose();
   };
 
@@ -82,21 +99,21 @@ export function DedupDialog({
           <button onClick={onClose} className={btnGhost}>
             Close
           </button>
-          <button onClick={() => void doFilter()} disabled={!canAct} className={btnGhost}>
+          <button onClick={() => void doFilter(false)} disabled={!canAct} className={btnGhost}>
             Filter to duplicates
           </button>
-          <button onClick={() => void doExport()} disabled={!canAct} className={btnGhost}>
+          <button onClick={() => void doFilter(true)} disabled={!canAct} className={btnGhost}>
             Export duplicates…
           </button>
           {/* Removal mutates the document, so it isn't offered for indexed
               read-only documents (F10); scan/filter/export still work. */}
-          {meta.backing !== "indexedReadOnly" && (
+          {meta.backing !== "indexedReadOnly" && !meta.follow && (
             <button
               onClick={() => void doRemove()}
               disabled={!canAct || report?.duplicateRows === 0}
               className="rounded border border-red-300 px-3 py-1.5 text-sm text-red-700 hover:bg-red-50 disabled:opacity-40 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10"
             >
-              {working
+              {working === "removing"
                 ? "Removing…"
                 : `Remove ${report?.duplicateRows.toLocaleString() ?? ""} rows`}
             </button>
@@ -137,8 +154,8 @@ export function DedupDialog({
 
         <div className="flex items-center gap-3">
           <button
-            onClick={() => void startScan(spec, scope)}
-            disabled={keyColumns.length === 0 || scanning}
+            onClick={() => void doScan()}
+            disabled={keyColumns.length === 0 || scanning || working !== null}
             className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
           >
             {scanning ? "Scanning…" : "Scan for duplicates"}
@@ -169,7 +186,7 @@ export function DedupDialog({
 
         {stale && (
           <p className="rounded bg-violet-50 px-2 py-1.5 text-xs text-violet-700 dark:bg-violet-500/10 dark:text-violet-300">
-            The data changed since this scan — scan again before acting on it.
+            The data or scan options changed. Scan again before acting on these results.
           </p>
         )}
 

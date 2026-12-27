@@ -752,6 +752,24 @@ impl SqlWorkspace {
     }
 }
 
+fn source_columns(columns: &[TabularColumn]) -> Vec<SqlColumnInfo> {
+    let columns = &columns[..columns.len().min(SCHEMA_MAX_COLUMNS)];
+    let names = safe_query::column_names(columns.iter().map(|c| c.name.as_str()));
+    columns
+        .iter()
+        .zip(names)
+        .map(|(c, name)| SqlColumnInfo {
+            decl_type: c
+                .schema
+                .as_ref()
+                .map(|s| logical_name(s.logical_type))
+                .unwrap_or("text")
+                .to_string(),
+            name,
+        })
+        .collect()
+}
+
 fn file_table_info(entry: &FileEntry) -> SqlTableInfo {
     let columns = entry.backing.columns();
     let truncated = columns.len() > SCHEMA_MAX_COLUMNS;
@@ -763,19 +781,7 @@ fn file_table_info(entry: &FileEntry) -> SqlTableInfo {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| entry.alias.clone()),
         kind: entry.kind.wire_name().to_string(),
-        columns: columns
-            .into_iter()
-            .take(SCHEMA_MAX_COLUMNS)
-            .map(|c| SqlColumnInfo {
-                decl_type: c
-                    .schema
-                    .as_ref()
-                    .map(|s| logical_name(s.logical_type))
-                    .unwrap_or("text")
-                    .to_string(),
-                name: c.name,
-            })
-            .collect(),
+        columns: source_columns(&columns),
         columns_truncated: truncated,
         row_count: match entry.backing.row_count() {
             RowCountHint::Exact(n) | RowCountHint::Estimate(n) => Some(n),
@@ -929,8 +935,10 @@ impl SqlParam {
                     return Err(bad("decimal"));
                 }
                 t.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
                     .map(SqlValue::Real)
-                    .map_err(|_| bad("decimal"))
+                    .ok_or_else(|| bad("decimal"))
             }
             SqlParamType::Boolean => match raw.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => Ok(SqlValue::Integer(1)),
@@ -1017,12 +1025,18 @@ fn time_limit_error(limit: Duration) -> AppError {
 /// handler, so a runaway cross join aborts promptly. The handler is always
 /// cleared before returning — the connection stays reusable.
 pub(crate) fn run_query(
-    conn: &Connection,
+    conn: &mut Connection,
     sql: &str,
     params: &[SqlParam],
     limits: &ResolvedLimits,
     ctx: Option<&JobCtx>,
 ) -> AppResult<RunOutput> {
+    // The UI learns the cancellation ID from progress. Aggregates can spend
+    // the whole timeout computing their first and only row.
+    if let Some(ctx) = ctx {
+        ctx.flush_progress();
+        ctx.check()?;
+    }
     let deadline = Instant::now() + limits.time_limit;
     let token: Option<CancelToken> = ctx.map(JobCtx::cancel_token);
     {
@@ -1059,7 +1073,7 @@ fn run_query_inner(
 ) -> AppResult<RunOutput> {
     let mut stmt = prepare_checked(conn, sql)?;
     bind_params(&mut stmt, params)?;
-    let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     if columns.is_empty() {
         return Err(AppError::invalid("the statement returns no columns"));
     }
@@ -1105,7 +1119,7 @@ fn run_query_inner(
 pub(crate) fn validate_query(conn: &Connection, sql: &str) -> SqlValidation {
     match prepare_checked(conn, sql) {
         Ok(stmt) => {
-            let columns = stmt.column_names().iter().map(|c| c.to_string()).collect();
+            let columns = stmt.column_names().map(str::to_owned).collect();
             let parameters = (1..=stmt.parameter_count())
                 .filter_map(|i| {
                     stmt.parameter_name(i)
@@ -1133,7 +1147,7 @@ pub(crate) fn validate_query(conn: &Connection, sql: &str) -> SqlValidation {
 /// deadline and job cancellation, node collection is capped, and the handler
 /// is always cleared before returning so the connection stays reusable.
 pub(crate) fn explain_plan(
-    conn: &Connection,
+    conn: &mut Connection,
     sql: &str,
     params: &[SqlParam],
     limits: &ResolvedLimits,
@@ -1279,10 +1293,10 @@ pub(crate) fn export_result(
 /// Prepend `entry` to the persisted history ring (cap [`SQL_HISTORY_CAP`],
 /// most recent first).
 pub(crate) fn push_history(settings_dir: &Path, entry: SqlHistoryEntry) -> AppResult<()> {
-    let mut s = settings::load_settings(settings_dir);
-    s.sql_history.insert(0, entry);
-    s.sql_history.truncate(SQL_HISTORY_CAP);
-    settings::save_settings(settings_dir, &s)
+    settings::update_settings(settings_dir, |s| {
+        s.sql_history.insert(0, entry);
+        s.sql_history.truncate(SQL_HISTORY_CAP);
+    })
 }
 
 fn now_ms() -> u64 {
@@ -1390,7 +1404,7 @@ fn db_table_names(
     let mut names = std::collections::HashSet::new();
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_schema WHERE type IN ('table','view') \
-         AND name NOT LIKE 'sqlite_%'",
+         AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1435,19 +1449,7 @@ fn doc_table_info(alias: &str, doc: &Document) -> SqlTableInfo {
         alias: alias.to_string(),
         label: doc.meta().file_name,
         kind: "document".to_string(),
-        columns: columns
-            .into_iter()
-            .take(SCHEMA_MAX_COLUMNS)
-            .map(|c| SqlColumnInfo {
-                decl_type: c
-                    .schema
-                    .as_ref()
-                    .map(|s| logical_name(s.logical_type))
-                    .unwrap_or("text")
-                    .to_string(),
-                name: c.name,
-            })
-            .collect(),
+        columns: source_columns(&columns),
         columns_truncated: truncated,
         row_count: Some(doc.n_rows() as u64),
         path: None,
@@ -1466,7 +1468,7 @@ pub(crate) fn db_table_infos(
     {
         let mut stmt = conn.prepare(
             "SELECT name, type FROM sqlite_schema WHERE type IN ('table','view') \
-             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+             AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -1482,7 +1484,9 @@ pub(crate) fn db_table_infos(
     for (name, kind) in names {
         let mut columns: Vec<SqlColumnInfo> = Vec::new();
         let mut columns_truncated = false;
-        let mut stmt = conn.prepare("SELECT name, type FROM pragma_table_info(?1)")?;
+        let mut stmt = conn.prepare(
+            "SELECT name, type FROM pragma_table_xinfo(?1) WHERE hidden != 1 ORDER BY cid",
+        )?;
         let mut rows = stmt.query([&name])?;
         while let Some(row) = rows.next()? {
             if columns.len() >= SCHEMA_MAX_COLUMNS {
@@ -1660,10 +1664,10 @@ pub async fn sql_explain(
         let workspace = app.state::<SqlWorkspace>();
         let approved = app.state::<ApprovedSources>();
         let a = assemble_sources(&state, &workspace, &approved, &request.sources, true)?;
-        let conn =
+        let mut conn =
             safe_query::connect_with_sources(&approved, a.database.as_deref(), &a.docs, &a.files)?;
         let limits = request.limits.resolve();
-        explain_plan(&conn, &request.sql, &request.params, &limits, Some(ctx))
+        explain_plan(&mut conn, &request.sql, &request.params, &limits, Some(ctx))
     })
     .await
 }
@@ -1691,7 +1695,7 @@ pub async fn sql_run(
             history_sources.push(db.to_string_lossy().to_string());
         }
 
-        let conn = safe_query::connect_with_sources(
+        let mut conn = safe_query::connect_with_sources(
             &approved,
             assembled.database.as_deref(),
             &assembled.docs,
@@ -1699,7 +1703,7 @@ pub async fn sql_run(
         )?;
         let limits = request.limits.resolve();
         let started = Instant::now();
-        let outcome = run_query(&conn, &request.sql, &request.params, &limits, Some(ctx));
+        let outcome = run_query(&mut conn, &request.sql, &request.params, &limits, Some(ctx));
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         let (status, row_count, error) = match &outcome {
@@ -1828,10 +1832,11 @@ pub fn sql_history(app: tauri::AppHandle) -> AppResult<Vec<SqlHistoryEntry>> {
 /// Clear the persisted query history.
 #[tauri::command]
 pub fn sql_history_clear(app: tauri::AppHandle) -> AppResult<()> {
-    let dir = settings_dir(&app)?;
-    let mut s = settings::load_settings(&dir);
-    s.sql_history.clear();
-    settings::save_settings(&dir, &s)
+    clear_history(&settings_dir(&app)?)
+}
+
+fn clear_history(dir: &Path) -> AppResult<()> {
+    settings::update_settings(dir, |s| s.sql_history.clear())
 }
 
 // ---------------------------------------------------------------------------
@@ -1867,7 +1872,7 @@ mod tests {
         SqlLimits::default().resolve()
     }
 
-    fn run(conn: &Connection, sql: &str) -> AppResult<RunOutput> {
+    fn run(conn: &mut Connection, sql: &str) -> AppResult<RunOutput> {
         run_query(conn, sql, &[], &limits(), None)
     }
 
@@ -1969,7 +1974,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (approved, path) = test_db(dir.path());
         let d = doc("a\n1\n");
-        let conn = connect_with_sources(&approved, Some(&path), &[("d".into(), d)], &[]).unwrap();
+        let mut conn =
+            connect_with_sources(&approved, Some(&path), &[("d".into(), d)], &[]).unwrap();
 
         let denied = [
             // Blocked by the keyword whitelist (never reaches prepare).
@@ -2000,16 +2006,18 @@ mod tests {
             "SELECT 1; SELECT 2",
         ];
         for sql in denied {
-            assert!(run(&conn, sql).is_err(), "must be denied: {sql}");
+            assert!(run(&mut conn, sql).is_err(), "must be denied: {sql}");
         }
         // Nothing executed: table intact, document intact.
-        let out = run(&conn, "SELECT COUNT(*) FROM items").unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM items").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("3"));
-        let out = run(&conn, "SELECT COUNT(*) FROM d").unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM d").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("1"));
 
         // The multi-statement rejection carries its own clear message.
-        let err = run(&conn, "SELECT 1; SELECT 2").unwrap_err().to_string();
+        let err = run(&mut conn, "SELECT 1; SELECT 2")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("one statement at a time"), "{err}");
     }
 
@@ -2019,8 +2027,8 @@ mod tests {
         // through SELECT (allowed) even though bare PRAGMA is not.
         let dir = tempfile::tempdir().unwrap();
         let (approved, path) = test_db(dir.path());
-        let conn = connect_with_sources(&approved, Some(&path), &[], &[]).unwrap();
-        let out = run(&conn, "SELECT name FROM pragma_table_info('items')").unwrap();
+        let mut conn = connect_with_sources(&approved, Some(&path), &[], &[]).unwrap();
+        let out = run(&mut conn, "SELECT name FROM pragma_table_info('items')").unwrap();
         assert_eq!(out.rows.len(), 3);
     }
 
@@ -2080,9 +2088,10 @@ mod tests {
 
         let files = ws.resolve_files(&["labels".into()]).unwrap();
         let d = doc("id,qty\n1,10\n3,30\n");
-        let conn = connect_with_sources(&approved, None, &[("orders".into(), d)], &files).unwrap();
+        let mut conn =
+            connect_with_sources(&approved, None, &[("orders".into(), d)], &files).unwrap();
         let out = run(
-            &conn,
+            &mut conn,
             "SELECT COUNT(*) FROM labels l JOIN orders o ON l.id = o.id",
         )
         .unwrap();
@@ -2128,10 +2137,10 @@ mod tests {
         let (_, kind, backing) = open_backing(&approved, &path, None, cache.path(), None).unwrap();
         assert_eq!(kind, FileKind::Parquet);
         let src: SharedTabular = Arc::new(backing);
-        let conn = connect_with_sources(&approved, None, &[], &[("p".into(), src)]).unwrap();
-        let out = run(&conn, "SELECT COUNT(*) FROM p WHERE label IS NULL").unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[], &[("p".into(), src)]).unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM p WHERE label IS NULL").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("1"));
-        let out = run(&conn, "SELECT label FROM p WHERE id = 3").unwrap();
+        let out = run(&mut conn, "SELECT label FROM p WHERE id = 3").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("three"));
     }
 
@@ -2147,12 +2156,12 @@ mod tests {
         let (_, kind, backing) = open_backing(&approved, &jsonl, None, cache.path(), None).unwrap();
         assert_eq!(kind, FileKind::Json);
         let src: SharedTabular = Arc::new(backing);
-        let conn = connect_with_sources(&approved, None, &[], &[("j".into(), src)]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[], &[("j".into(), src)]).unwrap();
         // Keys union across records; a missing field lands as the import
         // engine's missing token (empty text), not SQL NULL — text plane.
-        let out = run(&conn, "SELECT COUNT(*) FROM j WHERE b = ''").unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM j WHERE b = ''").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("1"));
-        let out = run(&conn, "SELECT a FROM j ORDER BY a").unwrap();
+        let out = run(&mut conn, "SELECT a FROM j ORDER BY a").unwrap();
         assert_eq!(out.rows.len(), 2);
 
         // A .json record array works; an object document needs a pointer.
@@ -2161,8 +2170,8 @@ mod tests {
         approved.approve(&array).unwrap();
         let (_, _, backing) = open_backing(&approved, &array, None, cache.path(), None).unwrap();
         let src: SharedTabular = Arc::new(backing);
-        let conn = connect_with_sources(&approved, None, &[], &[("arr".into(), src)]).unwrap();
-        let out = run(&conn, "SELECT SUM(CAST(v AS INTEGER)) FROM arr").unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[], &[("arr".into(), src)]).unwrap();
+        let out = run(&mut conn, "SELECT SUM(CAST(v AS INTEGER)) FROM arr").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("30"));
 
         let object = dir.path().join("obj.json");
@@ -2175,8 +2184,8 @@ mod tests {
         let (_, _, backing) =
             open_backing(&approved, &object, Some("/records"), cache.path(), None).unwrap();
         let src: SharedTabular = Arc::new(backing);
-        let conn = connect_with_sources(&approved, None, &[], &[("o".into(), src)]).unwrap();
-        let out = run(&conn, "SELECT COUNT(*) FROM o").unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[], &[("o".into(), src)]).unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM o").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("2"));
     }
 
@@ -2242,11 +2251,11 @@ mod tests {
     fn params_are_bound_not_interpolated() {
         let approved = ApprovedSources::default();
         let d = doc("name\nAda\nBob\n");
-        let conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
         // A malicious value is inert data under binding; interpolation
         // would turn this into `... WHERE name = 'x' OR '1'='1'` (2 rows).
         let out = run_query(
-            &conn,
+            &mut conn,
             "SELECT COUNT(*) FROM d WHERE name = :name",
             &[param("name", SqlParamType::Text, Some("x' OR '1'='1"))],
             &limits(),
@@ -2256,7 +2265,7 @@ mod tests {
         assert_eq!(out.rows[0][0].as_deref(), Some("0"));
 
         let out = run_query(
-            &conn,
+            &mut conn,
             "SELECT COUNT(*) FROM d WHERE name = :name",
             &[param("name", SqlParamType::Text, Some("Ada"))],
             &limits(),
@@ -2270,17 +2279,17 @@ mod tests {
     fn params_validate_before_the_query_runs() {
         let approved = ApprovedSources::default();
         let d = doc("v\n1\n2\n");
-        let conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
         let sql = "SELECT COUNT(*) FROM d WHERE CAST(v AS INTEGER) > :min";
 
         // Missing parameter.
-        let err = run_query(&conn, sql, &[], &limits(), None)
+        let err = run_query(&mut conn, sql, &[], &limits(), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains(":min"), "{err}");
         // Mistyped value.
         let err = run_query(
-            &conn,
+            &mut conn,
             sql,
             &[param("min", SqlParamType::Integer, Some("abc"))],
             &limits(),
@@ -2291,7 +2300,7 @@ mod tests {
         assert!(err.contains("not a valid integer"), "{err}");
         // No value at all.
         let err = run_query(
-            &conn,
+            &mut conn,
             sql,
             &[param("min", SqlParamType::Integer, None)],
             &limits(),
@@ -2302,7 +2311,7 @@ mod tests {
         assert!(err.contains("no value"), "{err}");
         // Unused extra parameter.
         let err = run_query(
-            &conn,
+            &mut conn,
             sql,
             &[
                 param("min", SqlParamType::Integer, Some("1")),
@@ -2316,7 +2325,7 @@ mod tests {
         assert!(err.contains("not used"), "{err}");
         // Positional placeholders are rejected outright.
         let err = run_query(
-            &conn,
+            &mut conn,
             "SELECT COUNT(*) FROM d WHERE v = ?",
             &[],
             &limits(),
@@ -2328,7 +2337,7 @@ mod tests {
 
         // A well-typed run works.
         let out = run_query(
-            &conn,
+            &mut conn,
             sql,
             &[param("min", SqlParamType::Integer, Some("1"))],
             &limits(),
@@ -2340,6 +2349,9 @@ mod tests {
 
     #[test]
     fn typed_values_narrow_correctly() {
+        assert!(param("p", SqlParamType::Decimal, Some(&"9".repeat(400)))
+            .to_sql_value()
+            .is_err());
         assert_eq!(
             param("p", SqlParamType::Integer, Some(" 42 "))
                 .to_sql_value()
@@ -2391,14 +2403,14 @@ mod tests {
     fn row_and_byte_limits_truncate_the_spool() {
         let approved = ApprovedSources::default();
         let d = doc("v\naaaa\nbbbb\ncccc\n");
-        let conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
 
         let capped = ResolvedLimits {
             max_rows: 2,
             max_bytes: u64::MAX,
             time_limit: Duration::from_secs(60),
         };
-        let out = run_query(&conn, "SELECT v FROM d", &[], &capped, None).unwrap();
+        let out = run_query(&mut conn, "SELECT v FROM d", &[], &capped, None).unwrap();
         assert_eq!(out.rows.len(), 2);
         assert!(out.truncated);
 
@@ -2407,7 +2419,7 @@ mod tests {
             max_bytes: 1,
             time_limit: Duration::from_secs(60),
         };
-        let out = run_query(&conn, "SELECT v FROM d", &[], &capped, None).unwrap();
+        let out = run_query(&mut conn, "SELECT v FROM d", &[], &capped, None).unwrap();
         assert_eq!(out.rows.len(), 1, "stops right after the byte budget");
         assert!(out.truncated);
     }
@@ -2415,14 +2427,14 @@ mod tests {
     #[test]
     fn time_limit_aborts_with_a_clear_message() {
         let approved = ApprovedSources::default();
-        let conn = connect_with_sources(&approved, None, &[], &[]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[], &[]).unwrap();
         let tight = ResolvedLimits {
             max_rows: usize::MAX,
             max_bytes: u64::MAX,
             time_limit: Duration::from_millis(30),
         };
         let err = run_query(
-            &conn,
+            &mut conn,
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 100000000)
              SELECT COUNT(*) FROM c",
             &[],
@@ -2435,17 +2447,34 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_query_can_be_cancelled_before_its_first_row() {
+        let approved = ApprovedSources::default();
+        let mut conn = connect_with_sources(&approved, None, &[], &[]).unwrap();
+        let registry = Arc::new(JobRegistry::default());
+        let cancel = Arc::clone(&registry);
+        let ctx = registry.begin("sqlQuery", None, move |event| {
+            if let crate::job::JobEvent::Progress(progress) = event {
+                if progress.processed == 0 {
+                    cancel.cancel(progress.job_id);
+                }
+            }
+        });
+        let result = run_query(&mut conn, "SELECT COUNT(*)", &[], &limits(), Some(&ctx));
+        assert!(matches!(result, Err(AppError::Cancelled)));
+    }
+
+    #[test]
     fn cancel_aborts_and_the_connection_stays_usable() {
         let approved = ApprovedSources::default();
         let d = doc("v\n1\n2\n");
-        let conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
         let registry = JobRegistry::default();
         let ctx = registry.begin("test", None, |_| {});
         registry.cancel(ctx.id);
-        let result = run_query(&conn, "SELECT v FROM d", &[], &limits(), Some(&ctx));
+        let result = run_query(&mut conn, "SELECT v FROM d", &[], &limits(), Some(&ctx));
         assert!(matches!(result, Err(AppError::Cancelled)));
         // The guard handler was cleared: the same connection runs again.
-        let out = run(&conn, "SELECT COUNT(*) FROM d").unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM d").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("2"));
     }
 
@@ -2551,15 +2580,15 @@ mod tests {
         let approved = ApprovedSources::default();
         let d = doc("v\nold\n");
         d.write().unwrap().set_cell(0, 0, "new".into()).unwrap();
-        let conn =
+        let mut conn =
             connect_with_sources(&approved, None, &[("d".into(), Arc::clone(&d))], &[]).unwrap();
-        let out = run(&conn, "SELECT v FROM d").unwrap();
+        let out = run(&mut conn, "SELECT v FROM d").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("new"));
 
         // Another edit + a fresh connection (one per run) sees the newest.
         d.write().unwrap().set_cell(0, 0, "newest".into()).unwrap();
-        let conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
-        let out = run(&conn, "SELECT v FROM d").unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let out = run(&mut conn, "SELECT v FROM d").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("newest"));
     }
 
@@ -2626,9 +2655,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (approved, path) = test_db(dir.path());
         let d = doc("id,label\n1,one\n");
-        let conn = connect_with_sources(&approved, Some(&path), &[("d".into(), d)], &[]).unwrap();
+        let mut conn =
+            connect_with_sources(&approved, Some(&path), &[("d".into(), d)], &[]).unwrap();
         let plan = explain_plan(
-            &conn,
+            &mut conn,
             "SELECT * FROM items i JOIN d ON d.id = i.id WHERE i.id > :min",
             &[param("min", SqlParamType::Integer, Some("0"))],
             &limits(),
@@ -2639,22 +2669,22 @@ mod tests {
         let all: String = format!("{plan:?}");
         assert!(all.contains("SCAN") || all.contains("SEARCH"), "{all}");
 
-        assert!(explain_plan(&conn, "EXPLAIN SELECT 1", &[], &limits(), None).is_err());
-        assert!(explain_plan(&conn, "DELETE FROM items", &[], &limits(), None).is_err());
-        assert!(explain_plan(&conn, "SELECT 1; SELECT 2", &[], &limits(), None).is_err());
+        assert!(explain_plan(&mut conn, "EXPLAIN SELECT 1", &[], &limits(), None).is_err());
+        assert!(explain_plan(&mut conn, "DELETE FROM items", &[], &limits(), None).is_err());
+        assert!(explain_plan(&mut conn, "SELECT 1; SELECT 2", &[], &limits(), None).is_err());
     }
 
     #[test]
     fn explain_is_cancellable_and_time_limited_and_releases_its_handler() {
         let approved = ApprovedSources::default();
         let d = doc("id,label\n1,one\n");
-        let conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
 
         // Cancellation: a pre-cancelled job aborts the plan step.
         let registry = JobRegistry::default();
         let ctx = registry.begin("test", None, |_| {});
         registry.cancel(ctx.id);
-        let cancelled = explain_plan(&conn, "SELECT * FROM d", &[], &limits(), Some(&ctx));
+        let cancelled = explain_plan(&mut conn, "SELECT * FROM d", &[], &limits(), Some(&ctx));
         assert!(matches!(cancelled, Err(AppError::Cancelled)));
 
         // An already-expired deadline surfaces the time-limit error, not a
@@ -2664,18 +2694,69 @@ mod tests {
             max_bytes: u64::MAX,
             time_limit: Duration::from_nanos(0),
         };
-        let err = explain_plan(&conn, "SELECT * FROM d", &[], &expired, None)
+        let err = explain_plan(&mut conn, "SELECT * FROM d", &[], &expired, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("time limit"), "{err}");
 
         // The progress handler was cleared after each call: the same
         // connection still explains normally (no leaked interrupt handler).
-        let plan = explain_plan(&conn, "SELECT * FROM d", &[], &limits(), None).unwrap();
+        let plan = explain_plan(&mut conn, "SELECT * FROM d", &[], &limits(), None).unwrap();
         assert!(!plan.is_empty());
     }
 
     // ----- history -----------------------------------------------------------
+
+    fn history_entry() -> SqlHistoryEntry {
+        SqlHistoryEntry {
+            sql: "SELECT :p".into(),
+            params: vec![param("p", SqlParamType::Integer, Some("1"))],
+            sources: vec![],
+            ran_at_ms: 1,
+            status: "done".into(),
+            row_count: Some(1),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn preferences_omit_sql_history_without_removing_it_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        push_history(dir.path(), history_entry()).unwrap();
+        let prefs = settings::load_preferences(dir.path());
+        let payload = serde_json::to_value(&prefs).unwrap();
+        assert!(payload.get("sqlHistory").is_none());
+        assert!(payload.get("profiles").is_some());
+        settings::save_preferences(dir.path(), prefs).unwrap();
+        let loaded = settings::load_settings(dir.path());
+        assert_eq!(loaded.sql_history, vec![history_entry()]);
+    }
+
+    #[test]
+    fn preference_updates_keep_new_sql_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = settings::load_settings(dir.path());
+        push_history(dir.path(), history_entry()).unwrap();
+        prefs.recovery_enabled = true;
+        settings::save_preferences(dir.path(), prefs).unwrap();
+        let loaded = settings::load_settings(dir.path());
+        assert!(loaded.recovery_enabled);
+        assert_eq!(loaded.sql_history, vec![history_entry()]);
+    }
+
+    #[test]
+    fn preference_updates_never_restore_cleared_sql_history() {
+        let dir = tempfile::tempdir().unwrap();
+        push_history(dir.path(), history_entry()).unwrap();
+        let mut prefs = settings::load_settings(dir.path());
+        assert_eq!(prefs.sql_history, vec![history_entry()]);
+        clear_history(dir.path()).unwrap();
+        prefs.auto_save_record_on_navigate = true;
+        settings::save_preferences(dir.path(), prefs).unwrap();
+        let loaded = settings::load_settings(dir.path());
+        assert!(loaded.auto_save_record_on_navigate);
+        assert!(loaded.sql_history.is_empty());
+    }
 
     #[test]
     fn history_is_a_persisted_ring_never_executed_on_load() {
@@ -2708,6 +2789,33 @@ mod tests {
     }
 
     // ----- schema browser ----------------------------------------------------
+
+    #[test]
+    fn schema_names_match_sql_for_case_insensitive_duplicate_headers() {
+        let approved = ApprovedSources::default();
+        let d = doc("id,ID,ID (2),\n1,2,3,4\n");
+        let info = doc_table_info("d", &d.read().unwrap());
+        let mut conn = connect_with_sources(&approved, None, &[("d".into(), d)], &[]).unwrap();
+        let out = run(&mut conn, "SELECT * FROM d").unwrap();
+        let names: Vec<_> = info.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "ID (2)", "ID (2) (2)", "column_4"]);
+        assert_eq!(out.columns, names);
+    }
+
+    #[test]
+    fn sqlite_prefix_except_reserved_underscore_is_visible_and_checked_for_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (approved, path) = test_db(dir.path());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE sqliteData (a INT, b INT GENERATED ALWAYS AS (a+1));")
+            .unwrap();
+        let (tables, _) = db_table_infos(&approved, &path).unwrap();
+        let t = tables.iter().find(|t| t.alias == "sqliteData").unwrap();
+        assert_eq!(t.columns.len(), 2);
+        let names = db_table_names(&approved, &path).unwrap();
+        assert!(check_db_alias_collisions(["sqlitedata"].into_iter(), &names).is_err());
+    }
 
     #[test]
     fn schema_dtos_are_bounded_and_typed() {
@@ -2746,16 +2854,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (approved, path) = test_db(dir.path()); // real table `items` (3 rows)
         let d = doc("id,name,price\n99,DOCVALUE,0\n"); // exposed AS `items`
-        let conn =
+        let mut conn =
             connect_with_sources(&approved, Some(&path), &[("items".into(), d)], &[]).unwrap();
 
         // Unqualified `items` resolves to the temp doc vtab, NOT the db table.
-        let out = run(&conn, "SELECT name FROM items").unwrap();
+        let out = run(&mut conn, "SELECT name FROM items").unwrap();
         assert_eq!(out.rows.len(), 1);
         assert_eq!(out.rows[0][0].as_deref(), Some("DOCVALUE"));
         // main-qualification (the guard's suggested escape hatch) reaches the
         // real database table.
-        let out = run(&conn, "SELECT COUNT(*) FROM main.items").unwrap();
+        let out = run(&mut conn, "SELECT COUNT(*) FROM main.items").unwrap();
         assert_eq!(out.rows[0][0].as_deref(), Some("3"));
     }
 

@@ -1,7 +1,7 @@
 {
   "name": "ceesvee",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "description": "A fast, open-source CSV / delimited-file viewer and editor built with Tauri and React.",
   "license": "MIT",
@@ -20,13 +20,13 @@
   },
   "dependencies": {
     "@glideapps/glide-data-grid": "^6.0.3",
-    "@tauri-apps/api": "^2",
+    "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-clipboard-manager": "^2",
     "@tauri-apps/plugin-dialog": "^2",
     "@tauri-apps/plugin-fs": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-updater": "^2.10.1",
+    "@tauri-apps/plugin-updater": "~2.14.1",
     "lodash": "^4.17.21",
     "marked": "^4.0.10",
     "react": "^18.3.1",
@@ -37,7 +37,7 @@
   "devDependencies": {
     "@eslint/js": "^9.17.0",
     "@tailwindcss/vite": "^4.0.0",
-    "@tauri-apps/cli": "^2",
+    "@tauri-apps/cli": "~2.12.6",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.1.0",
     "@types/lodash": "^4.17.13",
@@ -49,12 +49,15 @@
     "eslint-plugin-react-hooks": "^5.1.0",
     "eslint-plugin-react-refresh": "^0.4.16",
     "globals": "^15.14.0",
-    "jsdom": "^25.0.1",
+    "jsdom": "^28.1.0",
     "prettier": "^3.4.2",
     "tailwindcss": "^4.0.0",
     "typescript": "~5.8.3",
     "typescript-eslint": "^8.18.1",
-    "vite": "^7.0.4",
-    "vitest": "^2.1.8"
+    "vite": "^7.3.8",
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "minimatch@^9": "^11.0.27"
   }
 }

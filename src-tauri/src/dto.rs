@@ -84,6 +84,10 @@ pub struct IndexedOpenStart {
 pub struct RowsResponse {
     pub start: usize,
     pub rows: Vec<Vec<String>>,
+    /// Absolute record numbers for filtered or sorted rows in the same snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records: Option<Vec<usize>>,
+    /// Empty when the document has no marked cells, otherwise parallel to rows.
     pub dirty: Vec<Vec<bool>>,
 }
 
@@ -119,6 +123,12 @@ pub struct FindOptions {
     pub whole_cell: bool,
     #[serde(default)]
     pub selection: Option<CellRect>,
+    /// Physical columns in display order when the selection spans hidden columns.
+    #[serde(default)]
+    pub columns: Option<Vec<usize>>,
+    /// Reject stale display coordinates after a filter, sort or edit.
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
     /// Stop after this many matches (indexed documents paginate find so a
     /// multi-GB scan cannot materialise millions of hits). `None` = no cap.
     #[serde(default)]
@@ -147,7 +157,8 @@ pub struct ReplaceResult {
 pub struct SelectionStats {
     pub count: usize,
     pub numeric_count: usize,
-    pub sum: f64,
+    /// None when the total overflows. The mean can still be represented.
+    pub sum: Option<f64>,
     pub avg: Option<f64>,
     pub min: Option<f64>,
     pub max: Option<f64>,

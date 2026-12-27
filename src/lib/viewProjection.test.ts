@@ -36,7 +36,7 @@ describe("projectColumns", () => {
   });
 
   it("pins arbitrary columns first, in pin order, and freezes them", () => {
-    const p = projectColumns(IDS, layout({ pinnedColumnIds: ["c3", "c0"] }));
+    const p = projectColumns(IDS, layout({ pinnedColumnIds: ["c3", "c0", "c3"] }));
     expect(p.physical).toEqual([3, 0, 1, 2, 4]);
     expect(p.frozen).toBe(2);
   });

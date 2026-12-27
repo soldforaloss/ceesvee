@@ -16,7 +16,7 @@ export function delimitedFilesInDir(
   dir: string,
   entries: { name: string; isFile: boolean }[],
 ): string[] {
-  const sep = dir.includes("\\") ? "\\" : "/";
+  const sep = !dir.startsWith("/") && dir.includes("\\") ? "\\" : "/";
   const base = dir.endsWith(sep) ? dir.slice(0, -1) : dir;
   return entries
     .filter((e) => e.isFile && isDelimitedFile(e.name))

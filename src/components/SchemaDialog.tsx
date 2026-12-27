@@ -54,11 +54,11 @@ export function SchemaDialog({ onClose }: { onClose: () => void }) {
   const [formatInput, setFormatInput] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
-  const [invalidReport, setInvalidReport] = useState<InvalidSampleReport | null>(null);
-  const [preview, setPreview] = useState<ConvertPreview | null>(null);
+  const [invalidScan, setInvalidReport] = useState<InvalidSampleReport | null>(null);
+  const [conversion, setPreview] = useState<ConvertPreview | null>(null);
 
   const schemaColumns = schemaInfo?.schema.columns ?? null;
-  const readOnly = meta?.backing === "indexedReadOnly";
+  const readOnly = meta?.backing === "indexedReadOnly" || !!meta?.follow;
   // A cancellable scan (infer / invalid-values / preview) is in flight when it
   // targets nothing (whole-document infer) or this selected column.
   const scanning = schemaScan !== null;
@@ -111,6 +111,14 @@ export function SchemaDialog({ onClose }: { onClose: () => void }) {
   if (!meta) return null;
 
   const isDirty = draft !== null && JSON.stringify(draft) !== storedKey;
+  // A long scan can finish after the user switched columns or edited the schema.
+  const matchesSelection = (scan: InvalidSampleReport | ConvertPreview | null) =>
+    !isDirty &&
+    scan?.columnId === selectedId &&
+    scan?.revision === meta.revision &&
+    scan.schemaRevision === schemaInfo?.schemaRevision;
+  const invalidReport = matchesSelection(invalidScan) ? invalidScan : null;
+  const preview = !readOnly && matchesSelection(conversion) ? conversion : null;
   const declared = storedSelected !== undefined;
   const converting = schemaConvert !== null && schemaConvert.columnId === selectedId;
 
@@ -168,7 +176,7 @@ export function SchemaDialog({ onClose }: { onClose: () => void }) {
     if (!selectedId || !preview) return;
     // Hand back BOTH revisions the preview was computed against so a schema
     // edit (or a data edit) since then is rejected before any cell changes.
-    const ok = await applyConversion(selectedId, preview.revision, preview.schemaRevision);
+    const ok = await applyConversion(preview.columnId, preview.revision, preview.schemaRevision);
     if (ok) {
       setPreview(null);
       setInvalidReport(null);

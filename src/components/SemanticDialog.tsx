@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import * as api from "../lib/tauri";
 import { matchingProfiles } from "../lib/profiles";
@@ -46,18 +46,29 @@ export function SemanticDialog({ onClose }: { onClose: () => void }) {
     revision: number;
   } | null>(null);
   const [working, setWorking] = useState(false);
+  const previewRequest = useRef(0);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   // Adopt a report computed earlier (it survives in the backend cache).
   useEffect(() => {
     void loadCached();
-  }, [loadCached]);
+  }, [loadCached, meta?.id]);
+
+  useEffect(() => {
+    setOverrides(profile?.semanticTypes ?? []);
+  }, [meta?.id, profile?.semanticTypes]);
 
   const { report, scanJobId, processed, total, error } = semantic;
   const scanning = scanJobId != null;
 
+  useEffect(() => {
+    previewRequest.current += 1;
+    setPreview(null);
+    setPreviewError(null);
+  }, [meta?.id, meta?.revision, report, overrides]);
+
   if (!meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
   const stale = report !== null && report.revision !== meta.revision;
   const columns = report ? applyOverrides(report.columns, meta.headers, overrides) : [];
 
@@ -73,18 +84,21 @@ export function SemanticDialog({ onClose }: { onClose: () => void }) {
   };
 
   const runPreview = async (column: number, sem: SemanticType, action: SemanticAction) => {
+    const request = ++previewRequest.current;
+    setPreview(null);
     setPreviewError(null);
     try {
       const revision = meta.revision;
       const data = await api.previewSemanticAction(meta.id, column, sem, action, revision);
-      setPreview({ column, semantic: sem, action, data, revision });
+      if (request === previewRequest.current)
+        setPreview({ column, semantic: sem, action, data, revision });
     } catch (e) {
-      setPreviewError(String(e));
+      if (request === previewRequest.current) setPreviewError(String(e));
     }
   };
 
   const confirmPreview = async () => {
-    if (!preview) return;
+    if (!preview || stale || readOnly) return;
     setWorking(true);
     // Echo the revision the PREVIEW saw — if the document changed while the
     // dialog stayed open (e.g. a global Undo), the backend rejects the apply
@@ -269,7 +283,7 @@ export function SemanticDialog({ onClose }: { onClose: () => void }) {
                           key={a}
                           onClick={() => void runPreview(c.column, shown, a)}
                           disabled={working || stale || readOnly}
-                          title={readOnly ? "Read-only (indexed) document" : undefined}
+                          title={readOnly ? "Read-only document" : undefined}
                           className={chipBtn}
                         >
                           {ACTION_LABELS[a]}…
@@ -300,7 +314,7 @@ export function SemanticDialog({ onClose }: { onClose: () => void }) {
                       <div className="mt-1.5 flex gap-2">
                         <button
                           onClick={() => void confirmPreview()}
-                          disabled={working || preview.data.affected === 0}
+                          disabled={working || stale || readOnly || preview.data.affected === 0}
                           className="rounded bg-violet-600 px-2 py-1 text-white hover:bg-violet-500 disabled:opacity-40"
                         >
                           {working ? "Applying…" : "Apply (one undo step)"}

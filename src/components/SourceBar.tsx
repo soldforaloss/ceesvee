@@ -2,24 +2,30 @@ import { useState } from "react";
 
 import { DELIMITER_OPTIONS, ENCODING_OPTIONS } from "../lib/labels";
 import { useActiveMeta, useStore } from "../store/useStore";
+import type { DocumentMeta } from "../types";
 
 const CUSTOM = "__custom__";
 
 export function SourceBar() {
   const meta = useActiveMeta();
+  // A memory warning and a pending custom delimiter belong to just one file.
+  return meta ? <SourceSettings key={meta.id} meta={meta} /> : null;
+}
+
+function SourceSettings({ meta }: { meta: DocumentMeta }) {
   const openReopenDialog = useStore((s) => s.openReopenDialog);
   const setHeaderMode = useStore((s) => s.setHeaderMode);
   const convertToEditable = useStore((s) => s.convertActiveToEditable);
   const indexing = useStore((s) => s.indexing);
 
-  const standard = DELIMITER_OPTIONS.some((o) => o.value === meta?.delimiter);
+  const standard = DELIMITER_OPTIONS.some((o) => o.value === meta.delimiter);
   const [customMode, setCustomMode] = useState(false);
   const [customValue, setCustomValue] = useState("");
   // After a refused convert (memory estimate), offer "convert anyway".
   const [offerForce, setOfferForce] = useState(false);
 
-  if (!meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const indexed = meta.backing === "indexedReadOnly";
+  const readOnly = indexed || !!meta.follow;
   // Reparse materialises the whole file, so indexed documents change their
   // source settings by re-opening instead.
   const canReparse = meta.path !== null && !readOnly;
@@ -117,7 +123,7 @@ export function SourceBar() {
         First row is header
       </label>
 
-      {readOnly && (
+      {indexed && (
         <span className="flex items-center gap-2">
           <span
             title="This document is served from a streaming record index instead of memory, so it can be huge — browsing, find, filter, export, diagnostics and profiling all work, but cells cannot be edited."
@@ -133,6 +139,7 @@ export function SourceBar() {
           ) : (
             <button
               onClick={() => void onConvert(offerForce)}
+              disabled={!!indexing}
               className="rounded border border-zinc-300 px-1.5 py-0.5 hover:border-violet-500 hover:text-violet-600 dark:border-zinc-600 dark:hover:text-violet-300"
               title={
                 offerForce

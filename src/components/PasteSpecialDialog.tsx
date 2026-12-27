@@ -2,6 +2,7 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useRef, useState } from "react";
 
 import * as api from "../lib/tauri";
+import { layoutIsTrivial, projectColumns } from "../lib/viewProjection";
 import { useActiveMeta, useStore } from "../store/useStore";
 import type { PastePreview, PasteSpecialOptions } from "../types";
 import { Modal } from "./Modal";
@@ -15,7 +16,8 @@ import { Modal } from "./Modal";
 export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
   const meta = useActiveMeta();
   const selectionRect = useStore((s) => s.selectionRect);
-  const reloadActive = useStore((s) => s.refreshActiveDoc);
+  const layout = useStore((s) => s.columnLayout);
+  const applyUpdate = useStore((s) => s.applyDocumentUpdate);
 
   const [text, setText] = useState<string | null>(null);
   const [mode, setMode] = useState<PasteSpecialOptions["mode"]>("overwrite");
@@ -35,15 +37,16 @@ export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
   const [previewRevision, setPreviewRevision] = useState<number | null>(null);
 
   const anchorRow = selectionRect?.y ?? 0;
-  // The rect is display-space; the paste anchor is a PHYSICAL column (F12
-  // layouts can hide/reorder columns) — consistent with the grid's own
-  // paste, which translates its anchor the same way.
-  const anchorCol = useStore.getState().displayColToPhysical(selectionRect?.x ?? 0);
+  const anchorCol = selectionRect?.x ?? 0;
   const selectionRows = selectionRect?.height ?? 0;
   const selectionCols = selectionRect?.width ?? 0;
 
   const options: PasteSpecialOptions = {
     mode,
+    columns:
+      meta && !layoutIsTrivial(layout)
+        ? projectColumns(meta.columnIds, layout).physical
+        : undefined,
     transpose,
     skipBlanks,
     trim,
@@ -51,12 +54,9 @@ export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
     firstRowHeaders,
   };
   const optionsKey = JSON.stringify([
-    mode,
-    transpose,
-    skipBlanks,
-    trim,
-    repeatToFill,
-    firstRowHeaders,
+    meta?.id,
+    meta?.revision,
+    options,
     anchorRow,
     anchorCol,
     selectionRows,
@@ -65,9 +65,13 @@ export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
 
   // Read the clipboard once when the dialog opens.
   useEffect(() => {
+    let cancelled = false;
     readText()
-      .then((clip) => setText(clip ?? ""))
-      .catch((e) => setError(String(e)));
+      .then((clip) => !cancelled && setText(clip ?? ""))
+      .catch((e) => !cancelled && setError(String(e)));
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Recompute the preview whenever the text or any option changes; stale
@@ -109,46 +113,47 @@ export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
           }
         });
     }, 150);
-    return () => clearTimeout(handle);
+    return () => {
+      clearTimeout(handle);
+      previewRequest.current = request + 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    meta?.id,
-    meta?.revision,
-    text,
-    mode,
-    transpose,
-    skipBlanks,
-    trim,
-    repeatToFill,
-    firstRowHeaders,
-  ]);
+  }, [optionsKey, text]);
 
   if (!meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
 
   // Fresh preview matching the current options — the only state Apply accepts.
   const previewCurrent = preview !== null && previewedKey === optionsKey;
 
   const apply = async () => {
     if (text === null || readOnly || !previewCurrent || previewRevision === null) return;
+    const request = previewRequest.current;
     setWorking(true);
     try {
       // Guarded by the revision the PREVIEW was computed against, so an edit
       // made while the dialog is open is rejected instead of applied blind.
-      await api.applyPasteSpecial(
-        meta.id,
-        text,
-        options,
-        anchorRow,
-        anchorCol,
-        selectionRows,
-        selectionCols,
-        previewRevision,
-      );
-      await reloadActive();
-      onClose();
+      const updated = await useStore
+        .getState()
+        .trackEdit(
+          meta.id,
+          api.applyPasteSpecial(
+            meta.id,
+            text,
+            options,
+            anchorRow,
+            anchorCol,
+            selectionRows,
+            selectionCols,
+            previewRevision,
+          ),
+        );
+      const stillOpen = request === previewRequest.current;
+      if (applyUpdate(meta, updated) && stillOpen) onClose();
     } catch (e) {
-      setError(String(e));
+      if (request === previewRequest.current && useStore.getState().activeId === meta.id)
+        setError(String(e));
+      else useStore.getState().setError(String(e));
     } finally {
       setWorking(false);
     }
@@ -187,7 +192,7 @@ export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
           <button
             onClick={() => void apply()}
             disabled={working || !previewCurrent || readOnly}
-            title={readOnly ? "Read-only (indexed) document" : undefined}
+            title={readOnly ? "Read-only document" : undefined}
             className="rounded bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-500 disabled:opacity-40"
           >
             {working ? "Applying…" : previewCurrent || !preview ? "Apply" : "Previewing…"}
@@ -232,7 +237,7 @@ export function PasteSpecialDialog({ onClose }: { onClose: () => void }) {
           {check("First row is headers", firstRowHeaders, setFirstRowHeaders)}
         </div>
 
-        {preview && (
+        {previewCurrent && preview && (
           <div className="space-y-2 rounded border border-zinc-200 p-2 dark:border-zinc-800">
             <p className="text-xs text-zinc-500 dark:text-zinc-400">
               {preview.rows.toLocaleString()} × {preview.cols} into row {preview.targetRow + 1},

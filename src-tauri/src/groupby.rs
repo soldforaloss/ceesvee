@@ -178,7 +178,7 @@ enum Acc {
     CountNonBlank(u64),
     CountDistinct(HashSet<String>),
     Sum(f64, bool),
-    Mean(f64, u64),
+    Mean(f64, usize),
     Min(Option<f64>),
     Max(Option<f64>),
     Median(Vec<f64>),
@@ -262,10 +262,10 @@ impl Acc {
                     *any = true;
                 }
             }
-            Acc::Mean(total, count) => {
+            Acc::Mean(mean, count) => {
                 if let Some(n) = number() {
-                    *total += n;
                     *count += 1;
+                    *mean = analyze::update_mean(*mean, n, *count);
                 }
             }
             Acc::Min(min) => {
@@ -317,9 +317,9 @@ impl Acc {
                     String::new()
                 }
             }
-            Acc::Mean(total, count) => {
+            Acc::Mean(mean, count) => {
                 if count > 0 {
-                    format_number(total / count as f64)
+                    format_number(mean)
                 } else {
                     String::new()
                 }
@@ -334,7 +334,7 @@ impl Acc {
                     let median = if values.len() % 2 == 1 {
                         values[mid]
                     } else {
-                        (values[mid - 1] + values[mid]) / 2.0
+                        values[mid - 1].midpoint(values[mid])
                     };
                     format_number(median)
                 }
@@ -718,12 +718,22 @@ mod tests {
     }
 
     #[test]
+    fn grouped_means_stay_finite_for_extreme_values() {
+        let d = doc("g,n\na,1e308\na,1e308\nb,-1e308\nb,1e308\n");
+        let s = spec(vec![0], vec![agg(Aggregate::Mean, Some(1))]);
+        let out = run_group(&d, &s);
+        assert_eq!(analyze::as_number(&out.rows()[0][1]), Some(1e308));
+        assert_eq!(out.rows()[1][1], "0");
+    }
+
+    #[test]
     fn median_handles_odd_and_even_group_sizes() {
-        let d = doc("g,n\na,1\na,3\na,2\nb,10\nb,20\n");
+        let d = doc("g,n\na,1\na,3\na,2\nb,10\nb,20\nc,1e308\nc,1e308\n");
         let s = spec(vec![0], vec![agg(Aggregate::Median, Some(1))]);
         let out = run_group(&d, &s);
         assert_eq!(out.rows()[0], vec!["a", "2"]); // odd: middle of 1,2,3
         assert_eq!(out.rows()[1], vec!["b", "15"]); // even: (10+20)/2
+        assert_eq!(analyze::as_number(&out.rows()[2][1]), Some(1e308));
     }
 
     #[test]

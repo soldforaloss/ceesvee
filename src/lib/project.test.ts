@@ -112,11 +112,24 @@ describe("pathKey", () => {
 
   it("keeps case on a case-sensitive filesystem (Linux): A.csv ≠ a.csv", () => {
     setCaseSensitivePaths(true);
-    // Separators and trailing slashes still normalise, but case is preserved so
-    // genuinely distinct files are never collapsed to one source id.
+    // Only / separates Linux directories. A backslash is a filename character.
     expect(pathKey("/data/A.csv")).toBe("/data/A.csv");
     expect(pathKey("/data/A.csv")).not.toBe(pathKey("/data/a.csv"));
-    expect(pathKey("/data\\sub/")).toBe("/data/sub");
+    expect(pathKey("/data//sub/")).toBe("/data/sub");
+    expect(pathKey("/data\\sub/")).toBe("/data\\sub");
+  });
+
+  it("keeps independent Linux sources, their tab order, and active tab", () => {
+    setCaseSensitivePaths(true);
+    const tabs = ["/data/A.csv", "/data/a.csv", "/data\\a.csv"].map((path, id) =>
+      meta({ id, path }),
+    );
+    const sources = buildSources(tabs, [], {});
+    expect(sources.map((s) => s.path)).toEqual(tabs.map((t) => t.path));
+    expect(buildTabsSection(sources, tabs, 2)).toEqual({
+      open: ["src-1", "src-2", "src-3"],
+      active: "src-3",
+    });
   });
 });
 

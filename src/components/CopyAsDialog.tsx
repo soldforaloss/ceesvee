@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { CLIPBOARD_WARN_CHARS, resolveCopyTarget } from "../lib/copyTarget";
 import * as api from "../lib/tauri";
+import { projectColumns } from "../lib/viewProjection";
 import { useActiveMeta, useStore } from "../store/useStore";
 import type { CopyFormat } from "../types";
 import { Modal } from "./Modal";
@@ -38,6 +39,7 @@ export function CopyAsDialog({ onClose }: { onClose: () => void }) {
   const selectionRect = useStore((s) => s.selectionRect);
   const selectedRows = useStore((s) => s.selectedRows);
   const selectedCols = useStore((s) => s.selectedCols);
+  const layout = useStore((s) => s.columnLayout);
 
   const hasSelection = selectionRect !== null || selectedRows.length > 0 || selectedCols.length > 0;
   const [scope, setScope] = useState<"selection" | "visible">(
@@ -78,7 +80,7 @@ export function CopyAsDialog({ onClose }: { onClose: () => void }) {
         : null,
       selectedRows,
       selectedCols,
-      meta.colCount,
+      projectColumns(meta.columnIds, layout).physical,
     );
     if (!target) {
       setError("Nothing is selected — choose “All visible rows” or select cells first.");
@@ -229,7 +231,7 @@ export function CopyAsDialog({ onClose }: { onClose: () => void }) {
                 Cancel
               </button>
               <button
-                onClick={() => void finish(pending)}
+                onClick={() => void finish(pending).catch((err) => setError(String(err)))}
                 className="rounded bg-amber-600 px-2 py-0.5 text-white hover:bg-amber-500"
               >
                 Copy anyway

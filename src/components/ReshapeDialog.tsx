@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { reshapeProblem } from "../lib/reshape";
 import * as api from "../lib/tauri";
@@ -49,9 +49,20 @@ export function ReshapeDialog({ onClose }: { onClose: () => void }) {
   const [aggregation, setAggregation] = useState<PivotAgg>("none");
   const [confirmedColumns, setConfirmedColumns] = useState(false);
   const [preview, setPreview] = useState<ReshapePreview | null>(null);
+  const previewRequest = useRef(0);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const running = derive?.kind === "reshape";
+  const running = starting || derive != null;
+  const invalidate = () => {
+    previewRequest.current += 1;
+    setPreview(null);
+    setConfirmedColumns(false);
+  };
+
+  useEffect(() => {
+    invalidate();
+  }, [meta?.id, meta?.revision]);
 
   if (!meta) return null;
   const headers = meta.headers.map((h, i) => h || `Column ${i + 1}`);
@@ -83,28 +94,28 @@ export function ReshapeDialog({ onClose }: { onClose: () => void }) {
     }
   };
 
-  const invalidate = () => {
-    setPreview(null);
-    setConfirmedColumns(false);
-  };
-
   const runPreview = async () => {
+    invalidate();
+    const request = previewRequest.current;
     setError(null);
     try {
-      setPreview(await api.previewReshape(meta.id, buildSpec(false), meta.revision));
+      const next = await api.previewReshape(meta.id, buildSpec(false), meta.revision);
+      if (request === previewRequest.current) setPreview(next);
     } catch (e) {
-      setError(String(e));
-      setPreview(null);
+      if (request === previewRequest.current) setError(String(e));
     }
   };
 
   const run = async () => {
+    setStarting(true);
     setError(null);
     try {
       const started = await api.startReshape(meta.id, buildSpec(confirmedColumns), meta.revision);
       trackDerive(started.jobId, started.docId, "reshape");
     } catch (e) {
       setError(String(e));
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -193,7 +204,7 @@ export function ReshapeDialog({ onClose }: { onClose: () => void }) {
                 : "bg-violet-600 hover:bg-violet-500"
             }`}
           >
-            {running
+            {starting || derive?.kind === "reshape"
               ? "Reshaping…"
               : overLimit && !confirmedColumns
                 ? `${preview?.outputColumns.toLocaleString()} columns — confirm`
@@ -327,7 +338,7 @@ export function ReshapeDialog({ onClose }: { onClose: () => void }) {
           <p className="text-xs text-red-600 dark:text-red-400">{error ?? deriveError}</p>
         )}
 
-        {running && derive && (
+        {derive?.kind === "reshape" && (
           <div className="flex items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
             <span>
               reshaping — {derive.processed.toLocaleString()}

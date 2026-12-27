@@ -146,9 +146,9 @@ impl ColumnarFormat {
 /// Sniff the container format: `PAR1` / `ARROW1` magic first, then an Arrow
 /// IPC stream probe (streams have no magic; validity is the probe).
 pub fn detect_format(path: &Path) -> AppResult<ColumnarFormat> {
+    let mut file = File::open(path)?;
     let mut head = [0u8; 8];
     let n = {
-        let mut file = File::open(path)?;
         let mut read = 0usize;
         loop {
             let got = file.read(&mut head[read..])?;
@@ -168,12 +168,28 @@ pub fn detect_format(path: &Path) -> AppResult<ColumnarFormat> {
     if n >= 6 && &head[..6] == b"ARROW1" {
         return Ok(ColumnarFormat::ArrowFile);
     }
-    match IpcStreamReader::try_new(BufReader::new(File::open(path)?), None) {
-        Ok(_) => Ok(ColumnarFormat::ArrowStream),
-        Err(_) => Err(AppError::invalid(
-            "not a recognised columnar file (expected Parquet, an Arrow IPC file, or an Arrow IPC stream)",
-        )),
+    // StreamReader allocates the advertised schema size BEFORE reading.
+    // Ordinary CSV and JSON headers can look like multi-gigabyte lengths.
+    // Bound the probe even on very large files. IPC also permits a legacy
+    // four-byte length without the continuation marker.
+    const MAX_SCHEMA_BYTES: u64 = 64 * 1024 * 1024;
+    if n == head.len() {
+        let first = u32::from_le_bytes(head[..4].try_into().unwrap());
+        let (prefix, size) = if first == u32::MAX {
+            (8, u32::from_le_bytes(head[4..].try_into().unwrap()) as u64)
+        } else {
+            (4, first as u64)
+        };
+        if (1..=MAX_SCHEMA_BYTES).contains(&size) && prefix + size <= file.metadata()?.len() {
+            let input = head.as_slice().chain(file);
+            if IpcStreamReader::try_new(BufReader::new(input), None).is_ok() {
+                return Ok(ColumnarFormat::ArrowStream);
+            }
+        }
     }
+    Err(AppError::invalid(
+        "not a recognised columnar file (expected Parquet, an Arrow IPC file, or an Arrow IPC stream)",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1528,6 +1544,7 @@ impl ColumnarHandle {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        self.check_source()?;
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(self.n_rows);
@@ -1573,6 +1590,7 @@ impl ColumnarHandle {
         range: Range<usize>,
         f: &mut dyn FnMut(usize, &[String]) -> AppResult<bool>,
     ) -> AppResult<()> {
+        self.check_source()?;
         let end = range.end.min(self.n_rows);
         let mut start = range.start.min(end);
         while start < end {
@@ -1597,6 +1615,7 @@ impl ColumnarHandle {
         indices: &[usize],
         f: &mut dyn FnMut(usize, &[String]) -> AppResult<bool>,
     ) -> AppResult<()> {
+        self.check_source()?;
         if let Some(&bad) = indices.iter().find(|&&i| i >= self.n_rows) {
             return Err(AppError::invalid(format!("row {bad} is out of range")));
         }
@@ -2925,6 +2944,21 @@ mod tests {
     // ----- arrow IPC file & stream ---------------------------------------------
 
     #[test]
+    fn stream_probe_rejects_text_and_impossible_schema_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        for contents in [
+            br#"[{"v":10}]"#.as_slice(),
+            b"first,last\nAda,Lovelace\n",
+            b"\xff\xff\xff\xff\xff\xff\xff\x7f",
+            b"\x00\x00\x01\x00tiny",
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(detect_format(&path).is_err());
+        }
+    }
+
+    #[test]
     fn arrow_ipc_file_and_stream_read_identically() {
         let dir = tempfile::tempdir().unwrap();
         let b1 = batch_of(vec![
@@ -2958,6 +2992,15 @@ mod tests {
         );
         assert_eq!(
             detect_format(&stream_path).unwrap(),
+            ColumnarFormat::ArrowStream
+        );
+        // Legacy stream headers omit the continuation marker.
+        let legacy_path = dir.path().join("legacy.arrows");
+        let stream = std::fs::read(&stream_path).unwrap();
+        assert_eq!(stream[..4], [0xff; 4]);
+        std::fs::write(&legacy_path, &stream[4..]).unwrap();
+        assert_eq!(
+            detect_format(&legacy_path).unwrap(),
             ColumnarFormat::ArrowStream
         );
 
@@ -3150,6 +3193,23 @@ mod tests {
     }
 
     // ----- cache bounds -----------------------------------------------------
+
+    #[test]
+    fn cached_reads_reject_replaced_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.arrow");
+        write_ipc_file(
+            &path,
+            &[batch_of(vec![("i", Arc::new(Int64Array::from(vec![1])))])],
+        );
+        let file = open(&path);
+        let handle = &file.handle;
+        assert_eq!(all_optional(handle).len(), 1);
+        std::fs::write(&path, b"replaced").unwrap();
+        assert!(handle.read_optional(0, 1, None).is_err());
+        assert!(handle.visit(0..1, &mut |_, _| Ok(true)).is_err());
+        assert!(handle.visit_at(&[0], &mut |_, _| Ok(true)).is_err());
+    }
 
     #[test]
     fn block_cache_stays_within_its_budget() {

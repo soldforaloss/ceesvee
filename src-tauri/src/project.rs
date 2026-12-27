@@ -37,7 +37,7 @@
 //!   queries, joins, comparisons and exports are surfaced as configuration
 //!   only; the front end must never execute them as a side effect of open.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -443,17 +443,40 @@ fn scan_for_data_keys(context: &str, value: &Value) -> AppResult<()> {
     }
 }
 
-/// Serialize `sections` and enforce the no-cell-data rule over the whole
-/// tree (typed, reserved and unknown alike).
-fn assert_sections_config_only(sections: &ProjectSections) -> AppResult<()> {
-    let value = serde_json::to_value(sections)
-        .map_err(|e| AppError::Other(format!("project serialization failed: {e}")))?;
-    if let Value::Object(map) = &value {
-        for (name, section) in map {
-            scan_for_data_keys(name, section)?;
+/// IPC names facet bucket keys `values`, a reserved data-bearing name in
+/// project files. Give just that typed field a disk alias before scanning.
+fn prepare_project_section(name: &str, value: &mut Value) -> AppResult<()> {
+    let view_key = match name {
+        "views" => "views",
+        "profiles" => "namedViews",
+        _ => return scan_for_data_keys(name, value),
+    };
+    for group in value.as_array_mut().into_iter().flatten() {
+        let Some(views) = group.get_mut(view_key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for view in views {
+            let Some(facets) = view
+                .get_mut("facets")
+                .and_then(|config| config.get_mut("facets"))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for facet in facets {
+                let Some(selection) = facet.get_mut("selection").and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                if let Some(keys) = selection.remove("values") {
+                    if selection.insert("selectedKeys".into(), keys).is_some() {
+                        return Err(AppError::invalid("duplicate facet selection keys"));
+                    }
+                }
+            }
         }
     }
-    Ok(())
+    scan_for_data_keys(name, value)
 }
 
 // ---------------------------------------------------------------------------
@@ -493,8 +516,24 @@ fn parse_project_bytes(bytes: &[u8]) -> AppResult<ProjectFile> {
             probe.format_version
         )));
     }
-    serde_json::from_slice(bytes)
-        .map_err(|e| AppError::invalid(format!("this is not a valid CEESVEE project file: {e}")))
+    let file: ProjectFile = serde_json::from_slice(bytes)
+        .map_err(|e| AppError::invalid(format!("this is not a valid CEESVEE project file: {e}")))?;
+    validate_sources(&file.sections.sources)?;
+    Ok(file)
+}
+
+/// The open plan and the per-source metadata both use this id as their key.
+fn validate_sources(sources: &[ProjectSource]) -> AppResult<()> {
+    let mut ids = HashSet::new();
+    for source in sources {
+        if source.id.trim().is_empty() || !ids.insert(&source.id) {
+            return Err(AppError::invalid(format!(
+                "empty or duplicate project source id \"{}\"",
+                source.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Load a project file and decode its source paths to absolute (against the
@@ -521,19 +560,38 @@ pub(crate) fn load_project_file(path: &Path) -> AppResult<ProjectFile> {
 /// project directory and enforcing the no-cell-data rule first. A failure at
 /// any point leaves the previous file byte-for-byte intact.
 pub(crate) fn write_project_file(path: &Path, file: &ProjectFile) -> AppResult<()> {
-    assert_sections_config_only(&file.sections)?;
+    protect_sources(path, &file.sections.sources)?;
     let dir = project_dir(path)?;
     let mut on_disk = file.clone();
     for source in &mut on_disk.sections.sources {
         source.path = encode_path(&dir, Path::new(&source.path));
     }
-    let json = serde_json::to_vec_pretty(&on_disk)
+    let mut encoded = serde_json::to_value(&on_disk)
+        .map_err(|e| AppError::Other(format!("project serialization failed: {e}")))?;
+    if let Some(sections) = encoded.get_mut("sections").and_then(Value::as_object_mut) {
+        for (name, section) in sections {
+            prepare_project_section(name, section)?;
+        }
+    }
+    let json = serde_json::to_vec_pretty(&encoded)
         .map_err(|e| AppError::Other(format!("project serialization failed: {e}")))?;
     save::atomic_write(path, BackupPolicy::None, |f| {
         use std::io::Write;
         f.write_all(&json)?;
         Ok(json.len() as u64)
     })?;
+    Ok(())
+}
+
+fn protect_sources(path: &Path, sources: &[ProjectSource]) -> AppResult<()> {
+    if sources
+        .iter()
+        .any(|source| util::same_path(path, Path::new(&source.path)))
+    {
+        return Err(AppError::invalid(
+            "choose a project destination different from its source files",
+        ));
+    }
     Ok(())
 }
 
@@ -761,12 +819,14 @@ enum ColumnCheck {
 fn sniff_first_record(path: &Path, open: &ProjectOpenSettings) -> Option<Vec<String>> {
     use std::io::Read;
     const SNIFF_BYTES: u64 = 128 * 1024;
-    let file = std::fs::File::open(path).ok()?;
+    let file = util::regular_file(path).ok()?;
     let mut bytes = Vec::new();
-    file.take(SNIFF_BYTES).read_to_end(&mut bytes).ok()?;
+    file.take(SNIFF_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    let complete = bytes.len() <= SNIFF_BYTES as usize;
+    bytes.truncate(SNIFF_BYTES as usize);
     let enc = match &open.encoding {
         Some(name) => encoding::from_name(name),
-        None => encoding::detect(&bytes).0,
+        None => encoding::detect_sample(&bytes, complete).0,
     };
     let (text, _) = encoding::decode(&bytes, enc);
     let delimiter = open
@@ -1235,7 +1295,11 @@ pub struct ProjectStateDto {
 /// Typed write of one registered section. Reserved sections and unknown
 /// names are rejected; the payload must both deserialize into the section's
 /// registered type AND pass the no-cell-data scan.
-fn set_section_typed(sections: &mut ProjectSections, name: &str, value: Value) -> AppResult<()> {
+fn set_section_typed(
+    sections: &mut ProjectSections,
+    name: &str,
+    mut value: Value,
+) -> AppResult<()> {
     if let Some(spec) = SECTION_REGISTRY.iter().find(|s| s.name == name) {
         if spec.reserved {
             return Err(AppError::invalid(format!(
@@ -1251,14 +1315,18 @@ fn set_section_typed(sections: &mut ProjectSections, name: &str, value: Value) -
             known.join(", ")
         )));
     }
-    scan_for_data_keys(name, &value)?;
+    prepare_project_section(name, &mut value)?;
     let shape = |e: serde_json::Error| {
         AppError::invalid(format!(
             "invalid payload for project section \"{name}\": {e}"
         ))
     };
     match name {
-        "sources" => sections.sources = serde_json::from_value(value).map_err(shape)?,
+        "sources" => {
+            let sources: Vec<ProjectSource> = serde_json::from_value(value).map_err(shape)?;
+            validate_sources(&sources)?;
+            sections.sources = sources;
+        }
         "tabs" => sections.tabs = serde_json::from_value(value).map_err(shape)?,
         "layout" => sections.layout = if value.is_null() { None } else { Some(value) },
         "views" => sections.views = serde_json::from_value(value).map_err(shape)?,
@@ -1371,6 +1439,16 @@ pub(crate) fn save_project(project: &mut OpenProject) -> AppResult<()> {
 /// Write a template copy (sources stripped, `template: true`) of the open
 /// project to `path`. The open project itself is not modified.
 pub(crate) fn save_template(project: &OpenProject, path: &Path) -> AppResult<()> {
+    if project
+        .path
+        .as_deref()
+        .is_some_and(|p| util::same_path(p, path))
+    {
+        return Err(AppError::invalid(
+            "a template cannot overwrite the open project",
+        ));
+    }
+    protect_sources(path, &project.file.sections.sources)?;
     let mut copy = project.file.clone();
     copy.template = true;
     copy.app_version = app_version();
@@ -1617,6 +1695,7 @@ mod tests {
                 anchor: RowAnchor {
                     identity: RowIdentity::SourceRecord { record: 3 },
                     content_hash: Some("abc123".into()),
+                    previous_key_spec: None,
                 },
                 star: true,
                 flag: false,
@@ -2009,6 +2088,32 @@ mod tests {
     }
 
     #[test]
+    fn project_preserves_facet_selections_without_permitting_data_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut file, _, _) = full_project(dir.path());
+        let mut view = a_view("v2");
+        view.facets = Some(serde_json::from_value(serde_json::json!({
+            "facets": [{"id":"city","kind":"text","columnId":"c0","selection":{"values":["NYC"]}}]
+        })).unwrap());
+        file.sections.profiles[0].named_views.push(view.clone());
+        file.sections.views[0].views.push(view);
+        for name in ["views", "profiles"] {
+            let mut via_ipc = ProjectSections::default();
+            let value = serde_json::to_value(&file.sections).unwrap()[name].clone();
+            set_section_typed(&mut via_ipc, name, value).unwrap();
+        }
+        let path = dir.path().join("facets.ceesveeproj");
+        write_project_file(&path, &file).unwrap();
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        scan_for_data_keys("whole file", &disk).unwrap();
+        assert_eq!(load_project_file(&path).unwrap().sections, file.sections);
+        for name in ["layout", "views", "profiles"] {
+            let invalid = serde_json::json!([{"values": ["not a selection"]}]);
+            assert!(set_section_typed(&mut file.sections, name, invalid).is_err());
+        }
+    }
+
+    #[test]
     fn data_bearing_sections_are_rejected_at_set_and_at_save() {
         let mut sections = ProjectSections::default();
         let err = set_section_typed(
@@ -2117,6 +2222,31 @@ mod tests {
     }
 
     // ----- open flow ----------------------------------------------------------
+
+    #[test]
+    fn header_probe_does_not_misdecode_utf8_cut_at_the_sample_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = format!(
+            "café,id\n{}étude,1\n",
+            "x".repeat(128 * 1024 - "café,id\n".len() - 1)
+        );
+        let path = write_csv(dir.path(), "orders.csv", &csv);
+        let first = sniff_first_record(&path, &ProjectOpenSettings::default()).unwrap();
+        assert_eq!(first, ["café", "id"]);
+    }
+
+    #[test]
+    fn a_project_cannot_silently_merge_sources_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut file, _, _) = full_project(dir.path());
+        file.sections.sources[1].id = "srcA".into();
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert!(parse_project_bytes(&bytes).is_err());
+        let mut current = ProjectSections::default();
+        let sources = serde_json::to_value(&file.sections.sources).unwrap();
+        assert!(set_section_typed(&mut current, "sources", sources).is_err());
+        assert!(current.sources.is_empty());
+    }
 
     #[test]
     fn preview_reports_ok_missing_changed_and_schema_incompatible() {
@@ -2369,6 +2499,27 @@ mod tests {
     }
 
     // ----- templates ----------------------------------------------------------
+
+    #[test]
+    fn project_and_template_saves_protect_source_files_and_the_open_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, source, _) = full_project(dir.path());
+        let path = dir.path().join("work.ceesveeproj");
+        write_project_file(&path, &file).unwrap();
+        let project = OpenProject {
+            path: Some(path.clone()),
+            file,
+            revision: 1,
+            saved_revision: 1,
+        };
+        let original = std::fs::read(&path).unwrap();
+        let data = std::fs::read(&source).unwrap();
+        assert!(save_template(&project, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(save_template(&project, &source).is_err());
+        assert!(write_project_file(&source, &project.file).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+    }
 
     #[test]
     fn templates_strip_sources_and_initialize_a_repeatable_workflow() {

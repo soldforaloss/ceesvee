@@ -25,5 +25,9 @@ describe("delimitedFilesInDir", () => {
       "C:\\data\\b.csv",
     ]);
     expect(delimitedFilesInDir("/data/", entries)).toEqual(["/data/a.csv", "/data/b.csv"]);
+    expect(delimitedFilesInDir("/data\\imports", entries)).toEqual([
+      "/data\\imports/a.csv",
+      "/data\\imports/b.csv",
+    ]);
   });
 });

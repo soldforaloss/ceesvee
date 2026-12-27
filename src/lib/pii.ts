@@ -1,12 +1,13 @@
 // Pure helpers for PII detection (F28).
 
-import type { PiiFinding } from "../types";
-
 /**
- * Column indices safe to export: those with NO findings. Returns null when
- * every column has findings (nothing safe).
+ * Exclude both detector hits and dictionary flags from a non-PII export.
+ * Returns null when every column is flagged.
  */
-export function nonPiiColumns(findings: PiiFinding[], columnCount: number): number[] | null {
+export function nonPiiColumns(
+  findings: { column: number }[],
+  columnCount: number,
+): number[] | null {
   const flagged = new Set(findings.map((f) => f.column));
   const safe = Array.from({ length: columnCount }, (_, i) => i).filter((i) => !flagged.has(i));
   return safe.length > 0 ? safe : null;

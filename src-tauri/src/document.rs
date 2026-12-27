@@ -6,8 +6,10 @@
 //!   rectangular);
 //! * `headers.len()` is the authoritative column count.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::analyze;
 use crate::dto::{
@@ -63,6 +65,29 @@ fn positional_column_ids(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("c{i}")).collect()
 }
 
+/// Only accept IDs the editor can mint. Reserve a representable successor
+/// for the next allocation, including when reading an untrusted journal.
+fn column_number(id: &str) -> Option<u64> {
+    let digits = id.strip_prefix('c')?;
+    if digits.starts_with('+') || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&i| i < u64::MAX - 1)
+}
+
+/// A few bytes in a clipboard block or recovery log can request billions
+/// of empty cells. Bound new storage before expanding the grid.
+fn row_growth_fits(rows: usize, cols: usize) -> bool {
+    grid_bytes(rows, cols) <= crate::index::MEMORY_DECISION_THRESHOLD
+}
+
+/// Minimum storage for the row and cell containers, before field contents.
+pub(crate) fn grid_bytes(rows: usize, cols: usize) -> u64 {
+    rows.saturating_mul(
+        size_of::<Vec<String>>().saturating_add(cols.saturating_mul(size_of::<String>())),
+    ) as u64
+}
+
 /// A removed column, captured for undo.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RemovedColumn {
@@ -81,6 +106,12 @@ struct RemovedColumn {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum EditOp {
     SetCells(Vec<CellEdit>),
+    HeaderMode {
+        before: Vec<String>,
+        after: Vec<String>,
+        promote: bool,
+        move_row: bool,
+    },
     InsertRows {
         at: usize,
         count: usize,
@@ -132,6 +163,25 @@ enum EditOp {
 struct OpMeta {
     id: u64,
     epoch_secs: u64,
+    /// A successful Revert All is an undoable return to this save point.
+    restored_save: bool,
+}
+
+/// The part of the live undo stack represented by this journal. Saving
+/// compacts the journal, but the editor keeps both sides of the save point.
+struct DocumentJournal {
+    writer: crate::journal::JournalWriter,
+    base: usize,
+    tip: usize,
+}
+
+impl DocumentJournal {
+    fn append_op(&mut self, op: &EditOp) {
+        if let Ok(op) = serde_json::to_value(op) {
+            self.writer
+                .append(&crate::journal::JournalRecord::Op { op });
+        }
+    }
 }
 
 /// One cell's before/after in a change summary (F15).
@@ -162,18 +212,18 @@ pub struct ChangeSummary {
 }
 
 /// Single-pass accumulator behind [`Document::column_summaries`].
-struct SummaryAccumulator {
+struct SummaryAccumulator<'a> {
     nulls: usize,
     numeric: usize,
     booly: usize,
     datey: usize,
-    unique: HashSet<String>,
-    sum: f64,
+    unique: HashSet<Cow<'a, str>>,
+    mean: f64,
     min: f64,
     max: f64,
 }
 
-impl Default for SummaryAccumulator {
+impl Default for SummaryAccumulator<'_> {
     fn default() -> Self {
         SummaryAccumulator {
             nulls: 0,
@@ -181,26 +231,25 @@ impl Default for SummaryAccumulator {
             booly: 0,
             datey: 0,
             unique: HashSet::new(),
-            sum: 0.0,
+            mean: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
         }
     }
 }
 
-impl SummaryAccumulator {
-    fn record(&mut self, cell: &str) {
+impl SummaryAccumulator<'_> {
+    /// Return the nonblank value for distinct counting. Editable documents
+    /// can keep a reference, but streamed row buffers are reused.
+    fn record<'s>(&mut self, cell: &'s str) -> Option<&'s str> {
         let trimmed = cell.trim();
         if trimmed.is_empty() {
             self.nulls += 1;
-            return;
-        }
-        if !self.unique.contains(trimmed) {
-            self.unique.insert(trimmed.to_string());
+            return None;
         }
         if let Some(n) = analyze::as_number(trimmed) {
             self.numeric += 1;
-            self.sum += n;
+            self.mean = analyze::update_mean(self.mean, n, self.numeric);
             if n < self.min {
                 self.min = n;
             }
@@ -212,6 +261,7 @@ impl SummaryAccumulator {
         } else if analyze::is_date(trimmed) {
             self.datey += 1;
         }
+        Some(trimmed)
     }
 
     fn into_summary(self, col: usize, count: usize, sampled: bool) -> ColumnSummary {
@@ -233,7 +283,7 @@ impl SummaryAccumulator {
         let numeric_summary = (self.numeric > 0).then_some(NumericSummary {
             min: self.min,
             max: self.max,
-            mean: self.sum / self.numeric as f64,
+            mean: self.mean,
         });
 
         ColumnSummary {
@@ -303,6 +353,8 @@ pub struct Document {
     rows: Vec<Vec<String>>,
     has_header_row: bool,
     delimiter: u8,
+    /// Recreate preamble skips, custom quoting and combined headers on reload.
+    dialect: Option<crate::dialect::CsvDialectOptions>,
     encoding_name: String,
     had_bom: bool,
     line_ending: LineEnding,
@@ -315,7 +367,7 @@ pub struct Document {
     redo_meta: Vec<OpMeta>,
     next_op_id: u64,
     /// Append-only crash-recovery journal (F16), when journaling is on.
-    journal: Option<crate::journal::JournalWriter>,
+    journal: Option<DocumentJournal>,
     /// Read-only follow/tail mode (F19).
     follow: bool,
     /// F19 "only new rows": when set, the filter view is a LIVE range from
@@ -323,8 +375,11 @@ pub struct Document {
     /// appended records stay visible while filtered. Cleared by an ordinary
     /// filter or clear-filter.
     follow_range_from: Option<usize>,
-    /// `undo_stack.len()` at the last save; the document is dirty when it differs.
+    /// Depth shared by the undo history and the last save.
     saved_marker: usize,
+    /// Edits leading to the saved file when a new edit replaced its redo
+    /// branch. Stored in redo order, so the next step is at the end.
+    saved_branch: Vec<EditOp>,
     /// Stable logical column IDs (F12), in lockstep with `headers`. Assigned
     /// positionally at parse ("c0".."cN-1"); inserts mint fresh IDs and every
     /// op carries the IDs it touches, so undo/redo restore identities exactly.
@@ -354,6 +409,9 @@ pub struct Document {
     /// structure changes touch every column; pure reorderings touch none).
     /// Lets per-column caches (F05 profiles) survive edits to other columns.
     col_revisions: Vec<u64>,
+    /// Raw grid badges keyed by the corresponding data revision. A view
+    /// filter or a tab switch need not rescan any in-memory cells.
+    inferred_kinds: Mutex<Vec<(u64, ColumnKind)>>,
     /// The revision at which the filter view last changed, for caches scoped
     /// to the visible rows.
     filter_revision: u64,
@@ -440,6 +498,7 @@ impl Document {
             rows,
             has_header_row,
             delimiter,
+            dialect: None,
             encoding_name: encoding.name().to_string(),
             had_bom,
             line_ending: if uses_crlf {
@@ -457,6 +516,7 @@ impl Document {
             follow: false,
             follow_range_from: None,
             saved_marker: 0,
+            saved_branch: Vec::new(),
             column_ids: positional_column_ids(n_cols_final),
             next_column_id: n_cols_final as u64,
             filter_rows: None,
@@ -464,6 +524,7 @@ impl Document {
             filter_view: None,
             revision: 1,
             col_revisions: vec![1; n_cols_final],
+            inferred_kinds: Mutex::default(),
             filter_revision: 1,
             import_info: import,
             fingerprint: None,
@@ -491,6 +552,7 @@ impl Document {
             rows: data,
             has_header_row: false,
             delimiter: b',',
+            dialect: None,
             encoding_name: "UTF-8".to_string(),
             had_bom: false,
             line_ending: if cfg!(windows) {
@@ -508,6 +570,7 @@ impl Document {
             follow: false,
             follow_range_from: None,
             saved_marker: 0,
+            saved_branch: Vec::new(),
             column_ids: positional_column_ids(cols),
             next_column_id: cols as u64,
             filter_rows: None,
@@ -515,6 +578,7 @@ impl Document {
             filter_view: None,
             revision: 1,
             col_revisions: vec![1; cols],
+            inferred_kinds: Mutex::default(),
             filter_revision: 1,
             import_info: ImportInfo::default(),
             fingerprint: None,
@@ -549,6 +613,7 @@ impl Document {
             rows: Vec::new(),
             has_header_row,
             delimiter: handle.delimiter(),
+            dialect: None,
             encoding_name,
             had_bom,
             line_ending: if uses_crlf {
@@ -566,6 +631,7 @@ impl Document {
             follow: false,
             follow_range_from: None,
             saved_marker: 0,
+            saved_branch: Vec::new(),
             column_ids: positional_column_ids(n_cols),
             next_column_id: n_cols as u64,
             filter_rows: None,
@@ -573,6 +639,7 @@ impl Document {
             filter_view: None,
             revision: 1,
             col_revisions: vec![1; n_cols],
+            inferred_kinds: Mutex::default(),
             filter_revision: 1,
             import_info: import,
             fingerprint: None,
@@ -605,6 +672,7 @@ impl Document {
             rows: Vec::new(),
             has_header_row: true,
             delimiter: b',',
+            dialect: None,
             encoding_name: "UTF-8".to_string(),
             had_bom: false,
             line_ending: if cfg!(windows) {
@@ -622,6 +690,7 @@ impl Document {
             follow: false,
             follow_range_from: None,
             saved_marker: 0,
+            saved_branch: Vec::new(),
             column_ids: positional_column_ids(n_cols),
             next_column_id: n_cols as u64,
             filter_rows: None,
@@ -629,6 +698,7 @@ impl Document {
             filter_view: None,
             revision: 1,
             col_revisions: vec![1; n_cols],
+            inferred_kinds: Mutex::default(),
             filter_revision: 1,
             import_info: ImportInfo::default(),
             fingerprint: None,
@@ -672,6 +742,7 @@ impl Document {
             rows: Vec::new(),
             has_header_row: true,
             delimiter: b',',
+            dialect: None,
             encoding_name: "UTF-8".to_string(),
             had_bom: false,
             line_ending: LineEnding::Lf,
@@ -685,6 +756,7 @@ impl Document {
             follow: false,
             follow_range_from: None,
             saved_marker: 0,
+            saved_branch: Vec::new(),
             column_ids,
             next_column_id: n_cols as u64,
             filter_rows: None,
@@ -692,6 +764,7 @@ impl Document {
             filter_view: None,
             revision: 1,
             col_revisions: vec![1; n_cols],
+            inferred_kinds: Mutex::default(),
             filter_revision: 1,
             import_info: ImportInfo::default(),
             fingerprint: None,
@@ -756,7 +829,7 @@ impl Document {
     }
 
     /// Cloned per-key schemas, parallel to `keys`, for
-    /// [`crate::sort::compare_rows_schema`] (cloned so the comparator can run
+    /// [`crate::sort::sort_indices`] (cloned so the comparator can run
     /// while row storage is independently borrowed).
     fn key_schemas(&self, keys: &[SortKey]) -> Vec<Option<crate::schema::ColumnSchema>> {
         keys.iter()
@@ -797,7 +870,12 @@ impl Document {
         &mut self,
         issues: impl IntoIterator<Item = crate::schema::SchemaIssue>,
     ) {
-        self.schema_issues.extend(issues);
+        let revision = self.revision;
+        self.schema_issues
+            .extend(issues.into_iter().map(|mut issue| {
+                issue.revision = revision;
+                issue
+            }));
         let len = self.schema_issues.len();
         if len > crate::schema::MAX_SCHEMA_ISSUES {
             self.schema_issues
@@ -1001,7 +1079,11 @@ impl Document {
         if self.is_editable() {
             return Err(AppError::invalid("document is already editable"));
         }
-        debug_assert!(rows.iter().all(|r| r.len() == self.headers.len()));
+        if rows.len() != self.n_rows() || rows.iter().any(|r| r.len() != self.headers.len()) {
+            return Err(AppError::invalid(
+                "the materialised rows do not match the source dimensions",
+            ));
+        }
         self.rows = rows;
         self.backing = Backing::Memory;
         // The row storage changed identity; anything captured against the
@@ -1138,6 +1220,14 @@ impl Document {
         self.has_header_row
     }
 
+    pub fn dialect(&self) -> Option<&crate::dialect::CsvDialectOptions> {
+        self.dialect.as_ref()
+    }
+
+    pub fn set_dialect(&mut self, dialect: Option<crate::dialect::CsvDialectOptions>) {
+        self.dialect = dialect;
+    }
+
     /// Canonical name of the encoding the source file was decoded from.
     pub fn encoding_name(&self) -> &str {
         &self.encoding_name
@@ -1170,6 +1260,12 @@ impl Document {
         self.archive_guard = guard;
     }
 
+    pub(crate) fn archive_path(&self) -> Option<&std::path::Path> {
+        self.archive
+            .as_ref()
+            .map(|a| std::path::Path::new(&a.archive_path))
+    }
+
     /// Attach the temp-directory guard backing a DERIVED document (F20–F23:
     /// append/join/group/pivot outputs spilled to disk). The guard's Drop
     /// deletes the directory when the document closes; a Save As clears it
@@ -1195,6 +1291,8 @@ impl Document {
     /// preview taken before the swap can never match the new document.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = revision;
+        self.touch_all_columns();
+        self.filter_revision = revision;
     }
 
     /// The revision that last changed this column's data. Out-of-range columns
@@ -1260,17 +1358,28 @@ impl Document {
     /// in source order). An active view sort (F12) is preserved: the new
     /// visible rows are re-ordered by the same keys.
     pub fn set_filter(&mut self, view: Vec<usize>) -> AppResult<()> {
-        self.filter_rows = Some(view);
-        self.recompose_row_view()
+        if view.iter().any(|&row| row >= self.n_rows()) {
+            return Err(AppError::invalid("filter row index out of range"));
+        }
+        self.replace_filter(Some(view))
+    }
+
+    fn replace_filter(&mut self, view: Option<Vec<usize>>) -> AppResult<()> {
+        let previous = std::mem::replace(&mut self.filter_rows, view);
+        if let Err(error) = self.recompose_row_view() {
+            self.filter_rows = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Drop the filter ingredient (a view sort, if any, stays applied).
     pub fn clear_filter(&mut self) -> AppResult<()> {
+        if self.filter_rows.is_some() {
+            self.replace_filter(None)?;
+        }
         // A cleared filter also ends the F19 live "only new rows" range.
         self.follow_range_from = None;
-        if self.filter_rows.take().is_some() {
-            self.recompose_row_view()?;
-        }
         Ok(())
     }
 
@@ -1284,8 +1393,12 @@ impl Document {
                 return Err(AppError::invalid("sort column out of range"));
             }
         }
-        self.view_sort = keys;
-        self.recompose_row_view()
+        let previous = std::mem::replace(&mut self.view_sort, keys);
+        if let Err(error) = self.recompose_row_view() {
+            self.view_sort = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Whether a non-destructive view sort is active.
@@ -1294,7 +1407,7 @@ impl Document {
     }
 
     /// Drop BOTH row-view ingredients (filter and view sort). Structural
-    /// mutations call this from the command layer: they shift the absolute
+    /// mutations call this after validation: they shift the absolute
     /// indices a snapshot view refers to.
     pub fn clear_row_view(&mut self) {
         // Ending the whole row view also ends the F19 live range.
@@ -1313,45 +1426,35 @@ impl Document {
 
     /// Rebuild the composed display→absolute mapping from the two ingredients
     /// and bump the revision (the visible-row set is an input to scoped
-    /// previews). The sort extracts only the key columns — streamed for
-    /// indexed documents — and is stable, so ties keep source/filter order.
+    /// previews). Sort borrowed rows in memory and stream just the key
+    /// columns for other backings. Ties keep source/filter order.
     fn recompose_row_view(&mut self) -> AppResult<()> {
         let composed = if self.view_sort.is_empty() {
             self.filter_rows.clone()
-        } else {
-            let base: Vec<usize> = match &self.filter_rows {
-                Some(rows) => rows.clone(),
+        } else if matches!(self.backing, Backing::Memory) {
+            let mut order = match &self.filter_rows {
+                Some(rows) => {
+                    if let Some(&bad) = rows.iter().find(|&&i| i >= self.rows.len()) {
+                        return Err(AppError::invalid(format!("row {bad} is out of range")));
+                    }
+                    rows.clone()
+                }
                 None => (0..self.n_rows()).collect(),
             };
-            // Remap the keys onto the extracted key-column layout.
-            let key_cols: Vec<usize> = self.view_sort.iter().map(|k| k.column).collect();
-            let local_keys: Vec<SortKey> = self
-                .view_sort
-                .iter()
-                .enumerate()
-                .map(|(i, k)| SortKey {
-                    column: i,
-                    descending: k.descending,
-                })
-                .collect();
-            let mut keyed: Vec<(usize, Vec<String>)> = Vec::with_capacity(base.len());
-            self.visit_rows_at(&base, &mut |_, row| {
-                let keys: Vec<String> = key_cols
-                    .iter()
-                    .map(|&c| row.get(c).cloned().unwrap_or_default())
-                    .collect();
-                keyed.push((0, keys));
-                Ok(true)
-            })?;
-            for (slot, &abs) in keyed.iter_mut().zip(base.iter()) {
-                slot.0 = abs;
-            }
-            // Columns with a declared schema (F31) view-sort in typed order.
-            let key_schemas = self.key_schemas(&self.view_sort);
-            keyed.sort_by(|a, b| {
-                crate::sort::compare_rows_schema(&a.1, &b.1, &local_keys, &key_schemas)
-            });
-            Some(keyed.into_iter().map(|(abs, _)| abs).collect())
+            crate::sort::sort_indices(
+                &mut order,
+                |i| &self.rows[i],
+                &self.view_sort,
+                &self.key_schemas(&self.view_sort),
+            );
+            Some(order)
+        } else {
+            Some(crate::sort::sort_streamed(
+                self,
+                self.filter_rows.as_deref(),
+                &self.view_sort,
+                &self.key_schemas(&self.view_sort),
+            )?)
         };
         self.filter_view = composed;
         self.revision += 1;
@@ -1379,7 +1482,7 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.undo_stack.len() != self.saved_marker
+        !self.saved_branch.is_empty() || self.undo_stack.len() != self.saved_marker
     }
 
     /// Cells changed since the last save, in absolute `(row, col)` coordinates
@@ -1404,7 +1507,7 @@ impl Document {
 
     // ----- metadata / windowed reads --------------------------------------
 
-    /// A window of rows plus a parallel dirty-flag matrix.
+    /// A window of rows plus dirty flags when any cells are marked.
     pub fn get_rows(&self, start: usize, count: usize) -> AppResult<RowsResponse> {
         let visible = self.visible_len();
         let start = start.min(visible);
@@ -1417,36 +1520,72 @@ impl Document {
             })
             .collect();
         let rows = self.fetch_rows(&abs)?;
-        let dirty: Vec<Vec<bool>> = abs
-            .iter()
-            .map(|&r| {
-                (0..self.headers.len())
-                    .map(|c| self.dirty_cells.contains(&(r, c)))
-                    .collect()
-            })
-            .collect();
-        Ok(RowsResponse { start, rows, dirty })
+        // Clean and read-only sheets need no per-cell lookups or JSON flags.
+        let dirty = if self.dirty_cells.is_empty() {
+            Vec::new()
+        } else {
+            abs.iter()
+                .map(|&r| {
+                    (0..self.headers.len())
+                        .map(|c| self.dirty_cells.contains(&(r, c)))
+                        .collect()
+                })
+                .collect()
+        };
+        let records = self.filter_view.is_some().then_some(abs);
+        Ok(RowsResponse {
+            start,
+            rows,
+            records,
+            dirty,
+        })
     }
 
     /// Aggregate numeric statistics over a rectangular selection (data-row
     /// coordinates). Computed in Rust so it scales to any selection size.
     pub fn selection_stats(&self, rect: CellRect) -> AppResult<SelectionStats> {
-        let row_end = rect.y.saturating_add(rect.height).min(self.visible_len());
         let col_end = rect.x.saturating_add(rect.width).min(self.headers.len());
+        self.selection_stats_in(rect, rect.x..col_end)
+    }
+
+    /// A display rectangle can span disjoint source columns. Scan its rows
+    /// once even if every adjacent pair is separated by a hidden column.
+    pub fn selection_stats_projected(
+        &self,
+        rect: CellRect,
+        columns: &[usize],
+    ) -> AppResult<SelectionStats> {
+        if columns.len() != rect.width
+            || columns.last().is_some_and(|&c| c >= self.n_cols())
+            || columns.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(AppError::invalid("invalid selection columns"));
+        }
+        self.selection_stats_in(rect, columns.iter().copied())
+    }
+
+    fn selection_stats_in(
+        &self,
+        rect: CellRect,
+        columns: impl ExactSizeIterator<Item = usize> + Clone,
+    ) -> AppResult<SelectionStats> {
+        let row_end = rect.y.saturating_add(rect.height).min(self.visible_len());
 
         let mut count = 0usize;
         let mut numeric_count = 0usize;
         let mut sum = 0.0f64;
+        let mut mean = 0.0f64;
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
 
-        if rect.y < row_end {
+        if rect.y < row_end && columns.len() > 0 {
             let mut per_row = |row: &[String]| {
-                for c in rect.x..col_end {
+                for c in columns.clone() {
                     count += 1;
                     if let Some(n) = row.get(c).and_then(|cell| analyze::as_number(cell)) {
                         numeric_count += 1;
                         sum += n;
+                        mean = analyze::update_mean(mean, n, numeric_count);
                         if n < min {
                             min = n;
                         }
@@ -1473,11 +1612,69 @@ impl Document {
         Ok(SelectionStats {
             count,
             numeric_count,
-            sum,
-            avg: has_numeric.then(|| sum / numeric_count as f64),
+            sum: sum.is_finite().then_some(sum),
+            avg: has_numeric.then_some(mean),
             min: has_numeric.then_some(min),
             max: has_numeric.then_some(max),
         })
+    }
+
+    /// Infer header badges with the same scan bounds and type precedence as
+    /// the full summaries, without collecting distinct strings or statistics.
+    /// Explicit schemas override these raw kinds in the grid. External
+    /// backings always visit their source so stale-file checks still run.
+    pub fn column_kinds(&self) -> AppResult<Vec<ColumnKind>> {
+        use analyze::CellClass::{Blank, Bool, Date, Number, Text};
+        let memory = matches!(self.backing, Backing::Memory);
+        let mut cache = self
+            .inferred_kinds
+            .lock()
+            .map_err(|_| AppError::Other("column type cache lock failed".into()))?;
+        let mut kinds = vec![ColumnKind::Text; self.n_cols()];
+        let mut pending = Vec::new();
+        for (c, kind) in kinds.iter_mut().enumerate() {
+            match cache.get(c) {
+                Some(&(revision, cached)) if memory && revision == self.column_revision(c) => {
+                    *kind = cached
+                }
+                _ => pending.push((c, Blank)),
+            }
+        }
+        if pending.is_empty() {
+            return Ok(kinds);
+        }
+        self.visit_rows(0..self.summary_scan_len(), &mut |_, row| {
+            // One text cell or a mix of nonblank types makes this column
+            // permanently text. Drop it from the rest of this scan.
+            pending.retain_mut(|(col, seen)| {
+                let cell = analyze::classify(row.get(*col).map(String::as_str).unwrap_or(""));
+                if cell == Blank {
+                    return true;
+                }
+                if cell == Text || (*seen != Blank && cell != *seen) {
+                    return false;
+                }
+                *seen = cell;
+                true
+            });
+            Ok(!pending.is_empty())
+        })?;
+        for (col, seen) in pending {
+            kinds[col] = match seen {
+                Number => ColumnKind::Number,
+                Date => ColumnKind::Date,
+                Bool => ColumnKind::Bool,
+                Blank | Text => ColumnKind::Text,
+            };
+        }
+        if memory {
+            *cache = kinds
+                .iter()
+                .enumerate()
+                .map(|(c, &kind)| (self.column_revision(c), kind))
+                .collect();
+        }
+        Ok(kinds)
     }
 
     /// Detect the type of, and summarise, every column in ONE pass over the
@@ -1493,12 +1690,26 @@ impl Document {
         // Flagged on every summary so the UI can say "first N rows" instead
         // of presenting a sample as whole-document statistics.
         let sampled = scan_end < self.n_rows();
-        self.visit_rows(0..scan_end, &mut |_, row| {
-            for (c, acc) in accs.iter_mut().enumerate() {
-                acc.record(row.get(c).map(String::as_str).unwrap_or(""));
+        if matches!(self.backing, Backing::Memory) {
+            for row in &self.rows {
+                for (acc, cell) in accs.iter_mut().zip(row) {
+                    if let Some(value) = acc.record(cell) {
+                        acc.unique.insert(Cow::Borrowed(value));
+                    }
+                }
             }
-            Ok(true)
-        })?;
+        } else {
+            self.visit_rows(0..scan_end, &mut |_, row| {
+                for (c, acc) in accs.iter_mut().enumerate() {
+                    if let Some(value) = acc.record(row.get(c).map(String::as_str).unwrap_or("")) {
+                        if !acc.unique.contains(value) {
+                            acc.unique.insert(Cow::Owned(value.to_owned()));
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+        }
         Ok(accs
             .into_iter()
             .enumerate()
@@ -1582,6 +1793,8 @@ impl Document {
     /// Mark the current state as saved (clears the dirty indicator and the
     /// dirty-cell highlights). `path` updates on Save As.
     pub fn mark_saved(&mut self, path: Option<PathBuf>) {
+        // The saved grid no longer contains discarded preambles or comments.
+        self.dialect = None;
         if let Some(p) = path {
             self.path = Some(p);
             // Save As turns an archive-backed document into an ordinary file
@@ -1592,7 +1805,23 @@ impl Document {
             self.display_name = None;
         }
         self.saved_marker = self.undo_stack.len();
+        self.saved_branch.clear();
+        // A redo of a previous restore no longer leads to this new save.
+        for meta in &mut self.redo_meta {
+            meta.restored_save = false;
+        }
         self.dirty_cells.clear();
+    }
+
+    /// Subsequent saves and crash recovery must use the interpretation
+    /// actually written, including an encoding chosen after a failed scan.
+    pub(crate) fn mark_saved_as(&mut self, path: PathBuf, options: &crate::dto::ExportOptions) {
+        let target = crate::encoding::from_name(&options.encoding);
+        self.delimiter = crate::util::delimiter_to_byte(&options.delimiter);
+        self.encoding_name = target.name().to_owned();
+        self.had_bom = options.bom && !crate::encoding::bom_for(target).is_empty();
+        self.line_ending = LineEnding::parse(&options.line_ending);
+        self.mark_saved(Some(path));
     }
 
     // ----- public edit API -------------------------------------------------
@@ -1613,6 +1842,87 @@ impl Document {
         Ok(())
     }
 
+    /// Tile raw values inside a grid selection. The destination includes the
+    /// original pattern. Its columns are mapped from display to source order.
+    pub fn fill_pattern(
+        &mut self,
+        source: CellRect,
+        dest: CellRect,
+        columns: &[usize],
+        expected_revision: u64,
+    ) -> AppResult<()> {
+        self.ensure_editable()?;
+        self.check_revision(expected_revision)?;
+        let mut seen = HashSet::new();
+        if source.width == 0
+            || source.height == 0
+            || dest.width < source.width
+            || dest.height < source.height
+            || dest.width > self.n_cols().saturating_sub(dest.x)
+            || dest.height > self.visible_len().saturating_sub(dest.y)
+            || source.x < dest.x
+            || source.y < dest.y
+            || source.x.saturating_add(source.width) > dest.x + dest.width
+            || source.y.saturating_add(source.height) > dest.y + dest.height
+            || columns.len() != dest.width
+            || columns
+                .iter()
+                .any(|&col| col >= self.n_cols() || !seen.insert(col))
+        {
+            return Err(AppError::invalid("invalid fill range or column mapping"));
+        }
+
+        // Check the repeated text and edit storage before cloning anything.
+        // Each pattern value occurs once inside the untouched source rectangle.
+        let too_large = || AppError::invalid("repeating the selection would use over 1 GiB");
+        let count = dest.width.checked_mul(dest.height).ok_or_else(too_large)?
+            - source.width * source.height;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut bytes =
+            count.saturating_mul(size_of::<(usize, usize, String)>() + size_of::<CellEdit>());
+        let left = source.x - dest.x;
+        let top = source.y - dest.y;
+        let pattern_cols = &columns[left..left + source.width];
+        let abs = |row| {
+            self.display_to_abs(row)
+                .ok_or_else(|| AppError::invalid("invalid fill row"))
+        };
+        for dy in 0..source.height {
+            let row = &self.rows[abs(source.y + dy)?];
+            let repeats_y = (dest.height - dy).div_ceil(source.height);
+            for (dx, &col) in pattern_cols.iter().enumerate() {
+                let copies = repeats_y * (dest.width - dx).div_ceil(source.width) - 1;
+                // The document and undo history each keep the new text.
+                bytes =
+                    bytes.saturating_add(row[col].len().saturating_mul(copies).saturating_mul(2));
+                if bytes as u64 > crate::index::MEMORY_DECISION_THRESHOLD {
+                    return Err(too_large());
+                }
+            }
+        }
+
+        let mut changes = Vec::new();
+        changes
+            .try_reserve_exact(count)
+            .map_err(|_| AppError::invalid("not enough memory for this fill"))?;
+        for dy in 0..dest.height {
+            let row = abs(dest.y + dy)?;
+            let pattern = &self.rows[abs(source.y + dy % source.height)?];
+            let in_pattern = (top..top + source.height).contains(&dy);
+            for (dx, &col) in columns.iter().enumerate() {
+                if in_pattern && (left..left + source.width).contains(&dx) {
+                    continue;
+                }
+                let value = &pattern[pattern_cols[dx % source.width]];
+                changes.push((row, col, value.clone()));
+            }
+        }
+        crate::schema_ops::apply_validated_cells(self, changes)?;
+        Ok(())
+    }
+
     pub fn insert_rows(&mut self, at: usize, count: usize) -> AppResult<()> {
         self.ensure_editable()?;
         if at > self.rows.len() {
@@ -1620,6 +1930,11 @@ impl Document {
         }
         if count == 0 {
             return Ok(());
+        }
+        if !row_growth_fits(count, self.n_cols()) {
+            return Err(AppError::invalid(
+                "inserting these rows would use over 1 GiB",
+            ));
         }
         let op = self.op_insert_rows(at, count);
         self.register(op);
@@ -1662,6 +1977,7 @@ impl Document {
         if at > self.headers.len() {
             return Err(AppError::invalid("column index out of range"));
         }
+        self.check_column_capacity(1)?;
         let op = self.op_insert_column(at, name);
         self.register(op);
         Ok(())
@@ -1720,155 +2036,64 @@ impl Document {
         Ok(())
     }
 
-    /// Paste a rectangular block at an anchor, growing the grid as needed. The
-    /// whole operation (any growth plus the writes) is a single undo step.
+    /// Paste a transformed clipboard block in DISPLAY order. Resolve every
+    /// destination and validate the batch before any growth or header change.
+    /// The complete operation enters the undo history as a single edit.
     pub fn paste(
         &mut self,
         anchor_row: usize,
         anchor_col: usize,
-        block: Vec<Vec<String>>,
+        mut block: Vec<Vec<String>>,
+        options: &crate::paste::PasteOptions,
     ) -> AppResult<()> {
+        use crate::paste::PasteMode;
         self.ensure_editable()?;
-        if block.is_empty() {
+        let width = block.iter().map(Vec::len).max().unwrap_or(0);
+        if width == 0 {
             return Ok(());
         }
-        if anchor_col >= self.headers.len() {
-            return Err(AppError::invalid("column index out of range"));
-        }
-        // `== len` is allowed so a paste can append at the end.
-        if anchor_row > self.rows.len() {
-            return Err(AppError::invalid("row index out of range"));
-        }
-        let block_rows = block.len();
-        let block_cols = block.iter().map(|r| r.len()).max().unwrap_or(0);
-        if block_cols == 0 {
-            return Ok(());
-        }
-
-        let needed_rows = anchor_row
-            .saturating_add(block_rows)
-            .saturating_sub(self.rows.len());
-        let needed_cols = anchor_col
-            .saturating_add(block_cols)
-            .saturating_sub(self.headers.len());
-
-        let mut sub: Vec<EditOp> = Vec::new();
-        if needed_rows > 0 {
-            let at = self.rows.len();
-            sub.push(self.op_insert_rows(at, needed_rows));
-        }
-        for _ in 0..needed_cols {
-            let at = self.headers.len();
-            let name = format!("Column {}", at + 1);
-            sub.push(self.op_insert_column(at, name));
-        }
-
-        let mut changes: Vec<(usize, usize, String)> = Vec::new();
+        let header_row = options.first_row_headers.then(|| block.remove(0));
+        let target =
+            crate::paste::target(self, options, anchor_row, anchor_col, block.len(), width)?;
+        self.check_column_capacity(target.added_cols)?;
+        let mut changes = Vec::new();
         for (dr, line) in block.into_iter().enumerate() {
+            let display_row = anchor_row + dr;
+            let row = match options.mode {
+                PasteMode::InsertRows => target.insert_at + dr,
+                PasteMode::Overwrite if display_row >= self.visible_len() => {
+                    self.n_rows() + (display_row - self.visible_len())
+                }
+                PasteMode::Overwrite => self
+                    .display_to_abs(display_row)
+                    .ok_or_else(|| AppError::invalid("row index out of range"))?,
+            };
             for (dc, value) in line.into_iter().enumerate() {
-                changes.push((anchor_row + dr, anchor_col + dc, value));
+                if options.mode == PasteMode::Overwrite
+                    && options.skip_blanks
+                    && value.trim().is_empty()
+                {
+                    continue;
+                }
+                changes.push((row, target.columns[dc], value));
             }
+        }
+        let (_, issues) = crate::schema_ops::validate_cells(self, &changes)?;
+
+        let mut sub = Vec::new();
+        for _ in 0..target.added_cols {
+            let at = self.headers.len();
+            sub.push(self.op_insert_column(at, format!("Column {}", at + 1)));
+        }
+        if target.added_rows > 0 {
+            sub.push(self.op_insert_rows(target.insert_at, target.added_rows));
         }
         if let Some(op) = self.op_set_cells(changes) {
             sub.push(op);
         }
-
-        match sub.len() {
-            0 => {}
-            1 => self.register(sub.pop().unwrap()),
-            _ => self.register(EditOp::Composite(sub)),
-        }
-        Ok(())
-    }
-
-    /// F14 Paste Special: apply a fully transformed block at the anchor as
-    /// ONE undoable operation. `first_row_headers` consumes the block's first
-    /// row as header renames for the target columns; `skip_blanks` leaves
-    /// destination cells untouched where the source cell is blank (overwrite
-    /// mode); `InsertRows` mode splices the block in as brand-new rows.
-    pub fn paste_special(
-        &mut self,
-        anchor_row: usize,
-        anchor_col: usize,
-        mut block: Vec<Vec<String>>,
-        mode: crate::paste::PasteMode,
-        skip_blanks: bool,
-        first_row_headers: bool,
-    ) -> AppResult<()> {
-        use crate::paste::PasteMode;
-        self.ensure_editable()?;
-        if anchor_col >= self.headers.len() {
-            return Err(AppError::invalid("column index out of range"));
-        }
-        if anchor_row > self.rows.len() {
-            return Err(AppError::invalid("row index out of range"));
-        }
-        let header_row = if first_row_headers && !block.is_empty() {
-            Some(block.remove(0))
-        } else {
-            None
-        };
-        let block_rows = block.len();
-        let block_cols = block
-            .iter()
-            .map(Vec::len)
-            .chain(header_row.iter().map(Vec::len))
-            .max()
-            .unwrap_or(0);
-        if block_cols == 0 {
-            return Ok(());
-        }
-
-        let mut sub: Vec<EditOp> = Vec::new();
-        let needed_cols = (anchor_col + block_cols).saturating_sub(self.headers.len());
-        for _ in 0..needed_cols {
-            let at = self.headers.len();
-            sub.push(self.op_insert_column(at, format!("Column {}", at + 1)));
-        }
-
-        match mode {
-            PasteMode::Overwrite => {
-                let needed_rows = (anchor_row + block_rows).saturating_sub(self.rows.len());
-                if needed_rows > 0 {
-                    let at = self.rows.len();
-                    sub.push(self.op_insert_rows(at, needed_rows));
-                }
-                let mut changes: Vec<(usize, usize, String)> = Vec::new();
-                for (dr, line) in block.into_iter().enumerate() {
-                    for (dc, value) in line.into_iter().enumerate() {
-                        if skip_blanks && value.trim().is_empty() {
-                            continue;
-                        }
-                        changes.push((anchor_row + dr, anchor_col + dc, value));
-                    }
-                }
-                if let Some(op) = self.op_set_cells(changes) {
-                    sub.push(op);
-                }
-            }
-            PasteMode::InsertRows => {
-                if block_rows > 0 {
-                    sub.push(self.op_insert_rows(anchor_row, block_rows));
-                    let mut changes: Vec<(usize, usize, String)> = Vec::new();
-                    for (dr, line) in block.into_iter().enumerate() {
-                        for (dc, value) in line.into_iter().enumerate() {
-                            if value.is_empty() {
-                                continue; // fresh rows are already blank
-                            }
-                            changes.push((anchor_row + dr, anchor_col + dc, value));
-                        }
-                    }
-                    if let Some(op) = self.op_set_cells(changes) {
-                        sub.push(op);
-                    }
-                }
-            }
-        }
-
         if let Some(names) = header_row {
-            for (i, name) in names.into_iter().enumerate() {
-                let col = anchor_col + i;
-                if col < self.headers.len() && !name.is_empty() && self.headers[col] != name {
+            for (col, name) in target.columns.into_iter().zip(names) {
+                if !name.is_empty() && self.headers[col] != name {
                     let op = EditOp::RenameColumn {
                         col,
                         old: self.headers[col].clone(),
@@ -1881,10 +2106,11 @@ impl Document {
         }
 
         match sub.len() {
-            0 => {}
+            0 => return Ok(()),
             1 => self.register(sub.pop().expect("checked length")),
             _ => self.register(EditOp::Composite(sub)),
         }
+        self.record_schema_issues(issues);
         Ok(())
     }
 
@@ -1919,6 +2145,7 @@ impl Document {
         if insert_at > self.headers.len() - remove.len() {
             return Err(AppError::invalid("column index out of range"));
         }
+        self.check_column_capacity(new_columns.len())?;
 
         let mut sub: Vec<EditOp> = Vec::new();
         if !remove.is_empty() {
@@ -1960,14 +2187,7 @@ impl Document {
         // Columns with a declared schema (F31) sort in typed order.
         let key_schemas = self.key_schemas(keys);
         let mut order: Vec<u32> = (0..self.rows.len() as u32).collect();
-        order.sort_by(|&a, &b| {
-            crate::sort::compare_rows_schema(
-                &self.rows[a as usize],
-                &self.rows[b as usize],
-                keys,
-                &key_schemas,
-            )
-        });
+        crate::sort::sort_indices(&mut order, |i| &self.rows[i as usize], keys, &key_schemas);
 
         // No-op if already sorted.
         if order.iter().enumerate().all(|(i, &o)| i as u32 == o) {
@@ -1980,41 +2200,43 @@ impl Document {
         Ok(())
     }
 
-    /// Toggle whether the first row is treated as a header. This re-interprets
-    /// the data, so it clears the undo history and dirty highlights.
+    /// An in-memory header change moves row zero between the data and the
+    /// header. Keep both names so undo also restores custom column labels.
     pub fn set_header_mode(&mut self, has_header: bool) -> AppResult<()> {
         self.ensure_editable()?;
         if has_header == self.has_header_row {
             return Ok(());
         }
-        if has_header {
-            if !self.rows.is_empty() {
-                self.headers = self.rows.remove(0);
-            }
-            self.has_header_row = true;
+        let after = if has_header {
+            self.rows.first().unwrap_or(&self.headers).clone()
         } else {
-            let demoted = std::mem::take(&mut self.headers);
-            let cols = demoted.len();
-            self.rows.insert(0, demoted);
-            self.headers = (0..cols).map(|i| format!("Column {}", i + 1)).collect();
-            self.has_header_row = false;
-        }
-        // Re-interpretation invalidates index-based history. Force the dirty
-        // indicator on (saved_marker can never equal the empty stack length).
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.undo_meta.clear();
-        self.redo_meta.clear();
-        // A journal against the OLD interpretation must not survive: its
-        // replay would target coordinates that no longer exist.
-        if let Some(journal) = self.journal.take() {
-            journal.delete();
-        }
-        self.dirty_cells.clear();
-        self.saved_marker = usize::MAX;
-        self.revision += 1;
-        self.touch_all_columns();
+            (1..=self.headers.len())
+                .map(|i| format!("Column {i}"))
+                .collect()
+        };
+        let op = EditOp::HeaderMode {
+            before: self.headers.clone(),
+            after,
+            promote: has_header,
+            move_row: !has_header || !self.rows.is_empty(),
+        };
+        self.apply(&op);
+        self.register(op);
         Ok(())
+    }
+
+    fn change_header(&mut self, promote: bool, move_row: bool, headers: &[String]) {
+        if move_row {
+            if promote {
+                self.rows.remove(0);
+                self.remap_dirty_rows_removed(&[0]);
+            } else {
+                self.rows.insert(0, std::mem::take(&mut self.headers));
+                self.remap_dirty_rows_inserted(0, 1);
+            }
+        }
+        self.headers = headers.to_vec();
+        self.has_header_row = promote;
     }
 
     // ----- change inspector / selective revert (F15) ------------------------
@@ -2033,7 +2255,23 @@ impl Document {
     /// it) — there are no "changes since save" to list, and the panel must
     /// say so instead of showing an empty, misleading list.
     pub fn saved_in_redo_branch(&self) -> bool {
-        self.saved_marker != usize::MAX && self.saved_marker > self.undo_stack.len()
+        self.saved_branch.is_empty()
+            && self.saved_marker != usize::MAX
+            && self.saved_marker > self.undo_stack.len()
+    }
+
+    /// Forward path from the common ancestor to a forked save point.
+    fn steps_to_save(&self) -> impl DoubleEndedIterator<Item = &EditOp> {
+        let undone = if self.saved_branch.is_empty() {
+            0
+        } else {
+            self.saved_marker.saturating_sub(self.undo_stack.len())
+        };
+        self.redo_stack
+            .iter()
+            .rev()
+            .take(undone)
+            .chain(self.saved_branch.iter().rev())
     }
 
     /// Whether an op touches only cell VALUES (never structure). Reverting
@@ -2106,12 +2344,27 @@ impl Document {
         ) {
             return None; // capture-as-delete keeps later edits recoverable
         }
+        let target = &self.undo_stack[index];
+        if Self::op_is_cell_only(target) || index + 1 == self.undo_stack.len() {
+            return None;
+        }
+        // Replaying an older header change or a structural revert can drop
+        // an edited row or move cells between coordinate systems.
+        fn contains_restore(op: &EditOp) -> bool {
+            match op {
+                EditOp::HeaderMode { .. } | EditOp::Inverse(_) => true,
+                EditOp::Composite(ops) => ops.iter().any(contains_restore),
+                _ => false,
+            }
+        }
+        if self.undo_meta[index].restored_save || contains_restore(target) {
+            return Some(
+                "later edits depend on this change — undo them first, or use Revert all".into(),
+            );
+        }
         let mut ins_rows = std::collections::HashSet::new();
         let mut ins_cols = std::collections::HashSet::new();
         Self::op_inserted_coords(&self.undo_stack[index], &mut ins_rows, &mut ins_cols, false);
-        if ins_rows.is_empty() && ins_cols.is_empty() {
-            return None;
-        }
         // What the op's own re-apply would put inside the inserted
         // structure: its trailing cell edits, blank otherwise.
         let mut own_edits = Vec::new();
@@ -2130,15 +2383,16 @@ impl Document {
         };
         let matches_own =
             |r: usize, c: usize| -> bool { cell(r, c) == own.get(&(r, c)).copied().unwrap_or("") };
-        let clean = ins_rows
-            .iter()
-            .all(|&r| (0..self.headers.len()).all(|c| matches_own(r, c)))
+        let clean = own.keys().all(|&(r, c)| matches_own(r, c))
+            && ins_rows
+                .iter()
+                .all(|&r| (0..self.headers.len()).all(|c| matches_own(r, c)))
             && ins_cols
                 .iter()
                 .all(|&c| (0..self.rows.len()).all(|r| matches_own(r, c)));
         if !clean {
             return Some(
-                "the content inside the structure this change added was edited \
+                "cells affected by this change were edited \
                  afterwards — revert those cells first, or use Revert all"
                     .to_string(),
             );
@@ -2149,9 +2403,19 @@ impl Document {
     /// Collect an op's cell edits (recursing into composites; an Inverse
     /// swaps old/new, because applying it restores the OLD values).
     fn collect_cell_edits(op: &EditOp, swapped: bool, out: &mut Vec<CellChange>) {
+        Self::sample_cell_edits(op, swapped, out, usize::MAX);
+    }
+
+    /// Count the whole operation, cloning only the strings that will be shown.
+    fn sample_cell_edits(
+        op: &EditOp,
+        swapped: bool,
+        out: &mut Vec<CellChange>,
+        limit: usize,
+    ) -> usize {
         match op {
             EditOp::SetCells(edits) => {
-                for e in edits {
+                for e in edits.iter().take(limit.saturating_sub(out.len())) {
                     let (old, new) = if swapped {
                         (e.new.clone(), e.old.clone())
                     } else {
@@ -2164,20 +2428,26 @@ impl Document {
                         new,
                     });
                 }
+                edits.len()
             }
-            EditOp::Composite(ops) => {
-                for sub in ops {
-                    Self::collect_cell_edits(sub, swapped, out);
-                }
-            }
-            EditOp::Inverse(inner) => Self::collect_cell_edits(inner, !swapped, out),
-            _ => {}
+            EditOp::Composite(ops) if swapped => ops
+                .iter()
+                .rev()
+                .map(|sub| Self::sample_cell_edits(sub, true, out, limit))
+                .sum(),
+            EditOp::Composite(ops) => ops
+                .iter()
+                .map(|sub| Self::sample_cell_edits(sub, false, out, limit))
+                .sum(),
+            EditOp::Inverse(inner) => Self::sample_cell_edits(inner, !swapped, out, limit),
+            _ => 0,
         }
     }
 
     fn op_kind(op: &EditOp) -> &'static str {
         match op {
             EditOp::SetCells(_) => "cellEdits",
+            EditOp::HeaderMode { .. } => "headerMode",
             EditOp::InsertRows { .. } => "insertRows",
             EditOp::DeleteRows { .. } => "deleteRows",
             EditOp::MoveRow { .. } => "moveRow",
@@ -2196,28 +2466,52 @@ impl Document {
     pub fn changes_since_save(&self) -> Vec<ChangeSummary> {
         const SAMPLE: usize = 10;
         let start = self.unsaved_start();
-        self.undo_stack[start..]
-            .iter()
-            .zip(self.undo_meta[start.min(self.undo_meta.len())..].iter())
-            .enumerate()
-            .map(|(offset, (op, meta))| {
-                let index = start + offset;
-                let mut cells = Vec::new();
-                Self::collect_cell_edits(op, false, &mut cells);
-                let structural = !Self::op_is_cell_only(op);
-                let blocked_reason = self.revert_block_reason(index);
-                ChangeSummary {
-                    id: meta.id,
-                    epoch_secs: meta.epoch_secs,
-                    kind: Self::op_kind(op).to_string(),
-                    cells_affected: cells.len(),
-                    sample: cells.into_iter().take(SAMPLE).collect(),
-                    structural,
-                    revertible: blocked_reason.is_none(),
-                    blocked_reason,
-                }
-            })
-            .collect()
+        let mut changes = Vec::new();
+        if !self.saved_branch.is_empty() {
+            // A fork also undoes saved edits. They no longer have a live
+            // operation ID, but must appear before the new changes.
+            let mut cells = Vec::new();
+            let mut structural = false;
+            let mut cells_affected = 0;
+            for op in self.steps_to_save().rev() {
+                structural |= !Self::op_is_cell_only(op);
+                cells_affected += Self::sample_cell_edits(op, true, &mut cells, SAMPLE);
+            }
+            changes.push(ChangeSummary {
+                id: 0,
+                epoch_secs: 0,
+                kind: "undoSaved".into(),
+                cells_affected,
+                sample: cells,
+                structural,
+                revertible: false,
+                blocked_reason: Some("Use Revert all to return to the saved file".into()),
+            });
+        }
+        changes.extend(
+            self.undo_stack[start..]
+                .iter()
+                .zip(self.undo_meta[start.min(self.undo_meta.len())..].iter())
+                .enumerate()
+                .map(|(offset, (op, meta))| {
+                    let index = start + offset;
+                    let mut cells = Vec::new();
+                    let cells_affected = Self::sample_cell_edits(op, false, &mut cells, SAMPLE);
+                    let structural = !Self::op_is_cell_only(op);
+                    let blocked_reason = self.revert_block_reason(index);
+                    ChangeSummary {
+                        id: meta.id,
+                        epoch_secs: meta.epoch_secs,
+                        kind: Self::op_kind(op).to_string(),
+                        cells_affected,
+                        sample: cells,
+                        structural,
+                        revertible: blocked_reason.is_none(),
+                        blocked_reason,
+                    }
+                }),
+        );
+        changes
     }
 
     fn unsaved_index_of(&self, op_id: u64) -> AppResult<usize> {
@@ -2238,6 +2532,13 @@ impl Document {
         let index = self.unsaved_index_of(op_id)?;
         if let Some(reason) = self.revert_block_reason(index) {
             return Err(AppError::invalid(reason));
+        }
+        if Self::op_is_cell_only(&self.undo_stack[index]) {
+            // Capture the current values. Applying a historical inverse
+            // directly would lose any subsequent edits on the next undo.
+            let mut edits = Vec::new();
+            Self::collect_cell_edits(&self.undo_stack[index], true, &mut edits);
+            return self.set_cells(edits.into_iter().map(|e| (e.row, e.col, e.new)).collect());
         }
         match self.undo_stack[index].clone() {
             // Reverting a plain insert REMOVES structure that later cell
@@ -2276,6 +2577,7 @@ impl Document {
         Self::collect_cell_edits(&self.undo_stack[index], false, &mut edits);
         let changes: Vec<(usize, usize, String)> = edits
             .into_iter()
+            .rev()
             .filter(|e| cells.contains(&(e.row, e.col)))
             .map(|e| (e.row, e.col, e.old))
             .collect();
@@ -2294,7 +2596,11 @@ impl Document {
             return Err(AppError::invalid("column out of range"));
         }
         let start = self.unsaved_start();
-        if !self.undo_stack[start..].iter().all(Self::op_is_cell_only) {
+        if !self.undo_stack[start..]
+            .iter()
+            .chain(self.steps_to_save())
+            .all(Self::op_is_cell_only)
+        {
             return Err(AppError::invalid(
                 "structural changes exist since the last save — use Revert all",
             ));
@@ -2308,6 +2614,16 @@ impl Document {
             for e in edits {
                 if e.col == col {
                     oldest.entry(e.row).or_insert(e.old);
+                }
+            }
+        }
+        // Replay only the saved side of a fork, keeping its final value.
+        for op in self.steps_to_save() {
+            let mut edits = Vec::new();
+            Self::collect_cell_edits(op, false, &mut edits);
+            for e in edits {
+                if e.col == col {
+                    oldest.insert(e.row, e.new);
                 }
             }
         }
@@ -2328,18 +2644,29 @@ impl Document {
     /// safe: each inverse applies to exactly the state its op produced.
     pub fn revert_all_changes(&mut self) -> AppResult<()> {
         self.ensure_editable()?;
-        let start = self.unsaved_start();
-        if start >= self.undo_stack.len() {
-            return Err(AppError::invalid("nothing to revert"));
-        }
-        let inverses: Vec<EditOp> = self.undo_stack[start..]
+        let base = self.unsaved_start();
+        // Each previous restore already includes the inverse of all edits
+        // before it. Inverting them again would double the history each time.
+        let restored = self.undo_meta[base..].iter().rposition(|m| m.restored_save);
+        let start = restored.map_or(base, |i| base + i + 1);
+        let mut inverses: Vec<EditOp> = self.undo_stack[start..]
             .iter()
             .rev()
             .map(|op| EditOp::Inverse(Box::new(op.clone())))
             .collect();
+        if restored.is_none() {
+            inverses.extend(self.steps_to_save().cloned());
+        }
+        if inverses.is_empty() {
+            return Err(AppError::invalid("nothing to revert"));
+        }
         let composite = EditOp::Composite(inverses);
         self.apply(&composite);
         self.register(composite);
+        self.undo_meta
+            .last_mut()
+            .expect("registered revert")
+            .restored_save = true;
         Ok(())
     }
 
@@ -2351,10 +2678,18 @@ impl Document {
         self.revert(&op);
         self.revision += 1;
         self.stamp_touched(&op);
-        self.redo_stack.push(op);
         if let Some(journal) = &mut self.journal {
-            journal.append(&crate::journal::JournalRecord::Undo);
+            if self.undo_stack.len() < journal.base {
+                // The original op predates the last save. There is no op to
+                // undo on replay, so journal its inverse as an ordinary edit.
+                journal.append_op(&EditOp::Inverse(Box::new(op.clone())));
+                // Registering an inverse discards any redo branch on replay.
+                journal.tip = journal.base;
+            } else {
+                journal.writer.append(&crate::journal::JournalRecord::Undo);
+            }
         }
+        self.redo_stack.push(op);
         Ok(())
     }
 
@@ -2366,10 +2701,20 @@ impl Document {
         self.apply(&op);
         self.revision += 1;
         self.stamp_touched(&op);
-        self.undo_stack.push(op);
         if let Some(journal) = &mut self.journal {
-            journal.append(&crate::journal::JournalRecord::Redo);
+            let depth = self.undo_stack.len();
+            if depth < journal.base {
+                // Return toward the saved state by undoing a logged inverse.
+                journal.writer.append(&crate::journal::JournalRecord::Undo);
+            } else if depth >= journal.tip {
+                // This edit was already on the redo stack at save time.
+                journal.append_op(&op);
+                journal.tip = depth + 1;
+            } else {
+                journal.writer.append(&crate::journal::JournalRecord::Redo);
+            }
         }
+        self.undo_stack.push(op);
         Ok(())
     }
 
@@ -2377,16 +2722,30 @@ impl Document {
 
     /// Attach a journal; every subsequent operation is appended to it.
     pub fn attach_journal(&mut self, journal: crate::journal::JournalWriter) {
-        self.journal = Some(journal);
+        let depth = self.undo_stack.len();
+        self.journal = Some(DocumentJournal {
+            writer: journal,
+            base: depth,
+            tip: depth,
+        });
+    }
+
+    pub(crate) fn has_journal(&self) -> bool {
+        self.journal.is_some()
     }
 
     /// Detach the journal (close/reparse paths delete the file afterwards).
     pub fn take_journal(&mut self) -> Option<crate::journal::JournalWriter> {
-        self.journal.take()
+        self.journal.take().map(|journal| journal.writer)
     }
 
     /// The header describing this document's CURRENT baseline.
     pub fn journal_header(&self) -> crate::journal::JournalHeader {
+        let positional = self
+            .column_ids
+            .iter()
+            .enumerate()
+            .all(|(i, id)| column_number(id) == Some(i as u64));
         crate::journal::JournalHeader {
             version: crate::journal::JOURNAL_VERSION,
             path: self
@@ -2398,16 +2757,52 @@ impl Document {
             delimiter: (self.delimiter as char).to_string(),
             encoding: self.encoding_name.clone(),
             has_header_row: self.has_header_row,
+            dialect: self.dialect.clone(),
+            column_ids: (!positional).then(|| self.column_ids.clone()),
+            next_column_id: (self.next_column_id != self.n_cols() as u64)
+                .then_some(self.next_column_id),
             base_revision: self.revision,
         }
+    }
+
+    /// Restore the saved baseline before replay or attaching a new writer.
+    pub(crate) fn restore_journal_columns(
+        &mut self,
+        header: &crate::journal::JournalHeader,
+    ) -> AppResult<()> {
+        let next = header.next_column_id.unwrap_or(self.n_cols() as u64);
+        if next < self.n_cols() as u64 || next == u64::MAX {
+            return Err(AppError::invalid("invalid journal column counter"));
+        }
+        if let Some(ids) = &header.column_ids {
+            let mut seen = HashSet::new();
+            if ids.len() != self.n_cols()
+                || !ids
+                    .iter()
+                    .all(|id| column_number(id).is_some_and(|n| n < next && seen.insert(n)))
+            {
+                return Err(AppError::invalid("invalid journal column identities"));
+            }
+            self.column_ids.clone_from(ids);
+        }
+        self.next_column_id = next;
+        Ok(())
     }
 
     /// After a successful save the journal restarts against the new
     /// baseline (this is also its compaction step).
     pub fn reset_journal_baseline(&mut self) {
-        let header = self.journal_header();
-        if let Some(journal) = &mut self.journal {
-            let _ = journal.reset(&header);
+        if let Some(mut writer) = self.take_journal() {
+            // A save supersedes the pre-opt-out edits. Do not write the
+            // newly saved path or settings into a disabled journal.
+            if writer.is_paused() {
+                writer.delete();
+                return;
+            }
+            // Never append edits to the old baseline if compaction failed.
+            if writer.reset(&self.journal_header()).is_ok() {
+                self.attach_journal(writer);
+            }
         }
     }
 
@@ -2417,14 +2812,40 @@ impl Document {
     fn op_bounds_ok(op: &EditOp, rows: &mut usize, cols: &mut usize, inverse: bool) -> bool {
         match op {
             EditOp::SetCells(edits) => edits.iter().all(|e| e.row < *rows && e.col < *cols),
+            EditOp::HeaderMode {
+                before,
+                after,
+                promote,
+                move_row,
+            } => {
+                if before.len() != *cols || after.len() != *cols {
+                    return false;
+                }
+                if !move_row {
+                    return *promote && *rows == 0;
+                }
+                let next = if *promote != inverse {
+                    rows.checked_sub(1)
+                } else {
+                    rows.checked_add(1)
+                };
+                let Some(next) = next else {
+                    return false;
+                };
+                *rows = next;
+                true
+            }
             EditOp::InsertRows { at, count } => {
                 if inverse {
-                    if *at + *count > *rows {
+                    if *at > *rows || *count > *rows - *at {
                         return false;
                     }
                     *rows -= count;
                 } else {
-                    if *at > *rows {
+                    if *at > *rows
+                        || !row_growth_fits(*count, *cols)
+                        || rows.checked_add(*count).is_none()
+                    {
                         return false;
                     }
                     *rows += count;
@@ -2437,11 +2858,13 @@ impl Document {
                 // would re-insert ragged rows and break the rectangular
                 // invariant — e.g. a journal recovered against a source
                 // whose column count changed.
-                if removed.iter().any(|(_, row)| row.len() != *cols) {
+                if removed.iter().any(|(_, row)| row.len() != *cols)
+                    || removed.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                {
                     return false;
                 }
                 if inverse {
-                    if removed.iter().any(|(i, _)| *i > *rows) {
+                    if removed.iter().enumerate().any(|(n, (i, _))| *i > *rows + n) {
                         return false;
                     }
                     *rows += removed.len();
@@ -2454,7 +2877,10 @@ impl Document {
                 true
             }
             EditOp::MoveRow { from, to } => *from < *rows && *to < *rows,
-            EditOp::InsertColumn { at, .. } => {
+            EditOp::InsertColumn { at, id, .. } => {
+                if !id.is_empty() && column_number(id).is_none() {
+                    return false;
+                }
                 if inverse {
                     if *at >= *cols {
                         return false;
@@ -2469,11 +2895,16 @@ impl Document {
                 true
             }
             EditOp::DeleteColumns { removed } => {
+                if removed.iter().any(|c| {
+                    c.values.len() != *rows || (!c.id.is_empty() && column_number(&c.id).is_none())
+                }) || removed
+                    .windows(2)
+                    .any(|pair| pair[0].index >= pair[1].index)
+                {
+                    return false;
+                }
                 if inverse {
-                    if removed
-                        .iter()
-                        .any(|c| c.index > *cols || c.values.len() != *rows)
-                    {
+                    if removed.iter().enumerate().any(|(n, c)| c.index > *cols + n) {
                         return false;
                     }
                     *cols += removed.len();
@@ -2488,7 +2919,14 @@ impl Document {
             EditOp::RenameColumn { col, .. } => *col < *cols,
             EditOp::MoveColumn { from, to } => *from < *cols && *to < *cols,
             EditOp::SortRows { order } => {
-                order.len() == *rows && order.iter().all(|&i| (i as usize) < *rows)
+                if order.len() != *rows {
+                    return false;
+                }
+                let mut seen = vec![false; *rows];
+                order.iter().all(|&i| {
+                    seen.get_mut(i as usize)
+                        .is_some_and(|v| !std::mem::replace(v, true))
+                })
             }
             EditOp::Composite(ops) => {
                 if inverse {
@@ -2504,6 +2942,66 @@ impl Document {
         }
     }
 
+    /// Older journals may omit IDs or refer to a pre-save ID now assigned
+    /// positionally to a survivor. Resolve that ambiguity once, in the
+    /// operation we keep for undo, redo and subsequent crash recovery.
+    fn replay_inserted_ids<'a>(
+        &mut self,
+        ids: impl Iterator<Item = &'a mut String>,
+    ) -> AppResult<()> {
+        let mut inserted = HashSet::new();
+        for id in ids {
+            if let Some(n) = column_number(id) {
+                if (n >= self.next_column_id || !self.column_ids.contains(id)) && inserted.insert(n)
+                {
+                    self.next_column_id = self.next_column_id.max(n + 1);
+                    continue;
+                }
+            }
+            self.check_column_capacity(1)?;
+            inserted.insert(self.next_column_id);
+            *id = self.fresh_column_id();
+        }
+        Ok(())
+    }
+
+    /// Resolve structural IDs against the layout at each step, including
+    /// inverse operations that cross a saved baseline.
+    fn apply_journal_op(&mut self, op: &mut EditOp, inverse: bool) -> AppResult<()> {
+        match op {
+            EditOp::Composite(ops) => {
+                if inverse {
+                    for sub in ops.iter_mut().rev() {
+                        self.apply_journal_op(sub, true)?;
+                    }
+                } else {
+                    for sub in ops {
+                        self.apply_journal_op(sub, false)?;
+                    }
+                }
+                return Ok(());
+            }
+            EditOp::Inverse(inner) => return self.apply_journal_op(inner, !inverse),
+            EditOp::InsertColumn { at, id, .. } if inverse => id.clone_from(&self.column_ids[*at]),
+            EditOp::InsertColumn { id, .. } => self.replay_inserted_ids(std::iter::once(id))?,
+            EditOp::DeleteColumns { removed } if inverse => {
+                self.replay_inserted_ids(removed.iter_mut().map(|col| &mut col.id))?;
+            }
+            EditOp::DeleteColumns { removed } => {
+                for col in removed {
+                    col.id.clone_from(&self.column_ids[col.index]);
+                }
+            }
+            _ => {}
+        }
+        if inverse {
+            self.revert(op);
+        } else {
+            self.apply(op);
+        }
+        Ok(())
+    }
+
     /// Replay journal records (F16 recovery) in their original order,
     /// registering each as an ordinary operation — so the recovered
     /// document is dirty, fully undoable, and journals onward if a journal
@@ -2517,7 +3015,7 @@ impl Document {
         for record in records {
             match record {
                 crate::journal::JournalRecord::Op { op } => {
-                    let op: EditOp = serde_json::from_value(op.clone())
+                    let mut op: EditOp = serde_json::from_value(op.clone())
                         .map_err(|_| AppError::invalid("a journal operation no longer parses"))?;
                     let mut rows = self.rows.len();
                     let mut cols = self.headers.len();
@@ -2527,7 +3025,7 @@ impl Document {
                              copy or discard it",
                         ));
                     }
-                    self.apply(&op);
+                    self.apply_journal_op(&mut op, false)?;
                     self.register(op);
                     applied += 1;
                 }
@@ -2541,28 +3039,29 @@ impl Document {
     // ----- helpers: build + apply a fresh op, returning it (no stack push) --
 
     fn register(&mut self, op: EditOp) {
-        // If the saved state lived in the redo branch we're about to discard,
-        // it becomes permanently unreachable — so the document is dirty until the
-        // next save. Without this, `undo` (which shortens the stack) followed by a
-        // new edit can make `undo_stack.len()` coincide with `saved_marker` again
-        // and falsely report a clean document.
-        if self.saved_marker > self.undo_stack.len() {
-            self.saved_marker = usize::MAX;
+        // Preserve the path back to the saved file without changing Ctrl+Z.
+        // Move the discarded redo operations instead of cloning a table.
+        if self.saved_marker != usize::MAX && self.saved_marker > self.undo_stack.len() {
+            let count = self.saved_marker - self.undo_stack.len();
+            self.saved_branch
+                .extend(self.redo_stack.drain(self.redo_stack.len() - count..));
+            self.saved_marker = self.undo_stack.len();
         }
         self.revision += 1;
         self.stamp_touched(&op);
         self.next_op_id += 1;
         self.undo_meta.push(OpMeta {
             id: self.next_op_id,
+            restored_save: false,
             epoch_secs: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         });
         if let Some(journal) = &mut self.journal {
-            if let Ok(value) = serde_json::to_value(&op) {
-                journal.append(&crate::journal::JournalRecord::Op { op: value });
-            }
+            journal.base = journal.base.min(self.undo_stack.len());
+            journal.tip = self.undo_stack.len() + 1;
+            journal.append_op(&op);
         }
         self.undo_stack.push(op);
         self.redo_stack.clear();
@@ -2601,11 +3100,16 @@ impl Document {
                     *r = rev;
                 }
             }
-            EditOp::MoveRow { .. } | EditOp::SortRows { .. } => {}
-            EditOp::InsertRows { .. } | EditOp::DeleteRows { .. } => self.touch_all_columns(),
-            EditOp::InsertColumn { .. }
+            EditOp::MoveRow { .. } | EditOp::SortRows { .. } => self.clear_row_view(),
+            EditOp::HeaderMode { .. }
+            | EditOp::InsertRows { .. }
+            | EditOp::DeleteRows { .. }
+            | EditOp::InsertColumn { .. }
             | EditOp::DeleteColumns { .. }
-            | EditOp::MoveColumn { .. } => self.touch_all_columns(),
+            | EditOp::MoveColumn { .. } => {
+                self.clear_row_view();
+                self.touch_all_columns();
+            }
             EditOp::Composite(ops) => {
                 for sub in ops {
                     self.stamp_op(sub);
@@ -2629,7 +3133,19 @@ impl Document {
         Ok(())
     }
 
-    fn op_set_cells(&mut self, changes: Vec<(usize, usize, String)>) -> Option<EditOp> {
+    fn op_set_cells(&mut self, mut changes: Vec<(usize, usize, String)>) -> Option<EditOp> {
+        // Most batches are already unique and row-major. For arbitrary
+        // input, keep only the final write to each coordinate before
+        // comparing it to the original value.
+        if changes
+            .windows(2)
+            .any(|p| (p[0].0, p[0].1) >= (p[1].0, p[1].1))
+        {
+            let mut seen = HashSet::new();
+            changes.reverse();
+            changes.retain(|&(r, c, _)| seen.insert((r, c)));
+            changes.reverse();
+        }
         let mut edits: Vec<CellEdit> = Vec::new();
         for (row, col, new) in changes {
             let old = self.rows[row][col].clone();
@@ -2657,6 +3173,16 @@ impl Document {
         let op = EditOp::DeleteRows { removed };
         self.apply(&op);
         op
+    }
+
+    /// Check the whole allocation before a paste or replacement mutates cells.
+    fn check_column_capacity(&self, count: usize) -> AppResult<()> {
+        if self.next_column_id.saturating_add(count as u64) == u64::MAX {
+            return Err(AppError::invalid(
+                "the document has exhausted its column IDs",
+            ));
+        }
+        Ok(())
     }
 
     /// Mint a fresh stable column ID (F12). Never reused within a session.
@@ -2692,6 +3218,14 @@ impl Document {
 
     fn apply(&mut self, op: &EditOp) {
         match op {
+            EditOp::HeaderMode {
+                after,
+                promote,
+                move_row,
+                ..
+            } => {
+                self.change_header(*promote, *move_row, after);
+            }
             EditOp::SetCells(edits) => {
                 for e in edits {
                     self.rows[e.row][e.col] = e.new.clone();
@@ -2763,6 +3297,14 @@ impl Document {
 
     fn revert(&mut self, op: &EditOp) {
         match op {
+            EditOp::HeaderMode {
+                before,
+                promote,
+                move_row,
+                ..
+            } => {
+                self.change_header(!promote, *move_row, before);
+            }
             EditOp::SetCells(edits) => {
                 for e in edits {
                     self.rows[e.row][e.col] = e.old.clone();
@@ -3048,13 +3590,218 @@ mod tests {
     }
 
     #[test]
+    fn fill_pattern_follows_view_rows_and_projected_columns_in_one_undo() {
+        let mut d = doc_from(
+            "id,private,code\na,A,10\nb,B,20\nc,C,30\nd,D,40\ne,E,50\n",
+            true,
+        );
+        let original = d.rows().to_vec();
+        d.set_filter(vec![0, 2, 3, 4]).unwrap();
+        d.set_view_sort(vec![SortKey {
+            column: 0,
+            descending: true,
+        }])
+        .unwrap();
+        let source = CellRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let dest = CellRect {
+            height: 4,
+            ..source
+        };
+        d.fill_pattern(source, dest, &[2, 0], d.revision()).unwrap();
+        assert_eq!(d.rows()[2], ["e", "C", "50"]);
+        assert_eq!(d.rows()[0], ["d", "A", "40"]);
+        assert_eq!(d.rows()[1], original[1]);
+        assert_eq!(d.rows()[3..], original[3..]);
+        d.undo().unwrap();
+        assert_eq!(d.rows(), original);
+        assert!(!d.can_undo());
+        d.redo().unwrap();
+        assert_eq!(d.cell(2, 2), "50");
+    }
+
+    #[test]
+    fn fill_pattern_preserves_raw_text_and_drag_direction() {
+        let mut d = doc_from("a,b,c,d,e,f\n0,1,2,3,\"one\ntwo\",007\n", true);
+        let source = CellRect {
+            x: 4,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let dest = CellRect {
+            x: 1,
+            width: 5,
+            ..source
+        };
+        // Glide tiles from the upper left of the entire destination,
+        // skipping the original pattern even for a partial tile to its left.
+        d.fill_pattern(source, dest, &[1, 2, 3, 4, 5], d.revision())
+            .unwrap();
+        assert_eq!(
+            d.rows()[0],
+            ["0", "one\ntwo", "007", "one\ntwo", "one\ntwo", "007"]
+        );
+        let dest = CellRect {
+            x: 0,
+            width: 2,
+            ..source
+        };
+        let source = CellRect { width: 1, ..dest };
+        d.fill_pattern(source, dest, &[5, 0], d.revision()).unwrap();
+        assert_eq!(d.cell(0, 0), "007");
+    }
+
+    #[test]
+    fn fill_pattern_rejects_stale_or_malformed_ranges_without_writing() {
+        let mut d = doc_from("a,b\nA,1\nB,2", true);
+        let rev = d.revision();
+        let source = CellRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let dest = CellRect {
+            height: 2,
+            ..source
+        };
+        d.set_filter(vec![1, 0]).unwrap();
+        assert!(matches!(
+            d.fill_pattern(source, dest, &[0], rev),
+            Err(AppError::StaleRevision { .. })
+        ));
+        for (pattern, target, mapping) in [
+            (
+                CellRect {
+                    height: 0,
+                    ..source
+                },
+                dest,
+                vec![0],
+            ),
+            (
+                CellRect {
+                    y: usize::MAX,
+                    ..source
+                },
+                dest,
+                vec![0],
+            ),
+            (
+                CellRect {
+                    x: usize::MAX,
+                    ..source
+                },
+                CellRect {
+                    x: usize::MAX,
+                    width: 0,
+                    ..dest
+                },
+                vec![],
+            ),
+            (
+                source,
+                CellRect {
+                    width: usize::MAX,
+                    ..dest
+                },
+                vec![0],
+            ),
+            (source, CellRect { y: 1, ..dest }, vec![0]),
+            (source, CellRect { x: 1, ..dest }, vec![0]),
+            (source, dest, vec![]),
+            (source, dest, vec![2]),
+            (source, CellRect { width: 2, ..dest }, vec![0, 0]),
+        ] {
+            assert!(d
+                .fill_pattern(pattern, target, &mapping, d.revision())
+                .is_err());
+        }
+        d.set_follow(true);
+        assert!(d.fill_pattern(source, dest, &[0], d.revision()).is_err());
+        assert_eq!(d.cell(0, 0), "A");
+        assert_eq!(d.cell(1, 0), "B");
+        assert!(!d.can_undo());
+    }
+
+    #[test]
+    fn fill_pattern_validates_the_entire_batch_and_accounts_for_repeated_text() {
+        use crate::schema::{ColumnSchema, LogicalType, ValidationMode};
+        let mut d = doc_from("a,b,c\ninvalid,A,1", true);
+        let mut strict = ColumnSchema::new(d.column_ids()[2].clone(), "c", LogicalType::Integer);
+        strict.validation_mode = ValidationMode::Strict;
+        d.set_column_schema(strict);
+        let source = CellRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let dest = CellRect { width: 3, ..source };
+        assert!(d
+            .fill_pattern(source, dest, &[0, 1, 2], d.revision())
+            .is_err());
+        assert_eq!(d.rows()[0], ["invalid", "A", "1"]);
+        assert!(!d.can_undo());
+        let mut d = doc_from(
+            &format!("a\n{}\n{}", "x".repeat(1 << 20), "v\n".repeat(1025)),
+            true,
+        );
+        let dest = CellRect {
+            height: d.n_rows(),
+            ..source
+        };
+        let err = d
+            .fill_pattern(source, dest, &[0], d.revision())
+            .unwrap_err();
+        assert!(err.to_string().contains("1 GiB"));
+        assert_eq!(d.cell(1, 0), "v");
+        assert!(!d.can_undo());
+    }
+
+    #[test]
+    fn paste_overwrites_only_visible_rows_in_view_order() {
+        let mut d = doc_from("name\na\nb\nc\nd\n", true);
+        d.set_filter(vec![0, 2]).unwrap();
+        d.set_view_sort(vec![SortKey {
+            column: 0,
+            descending: true,
+        }])
+        .unwrap();
+        d.paste(
+            0,
+            0,
+            vec![
+                vec!["first".into()],
+                vec!["second".into()],
+                vec!["new".into()],
+            ],
+            &Default::default(),
+        )
+        .unwrap();
+        let values: Vec<_> = d.rows().iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(values, ["second", "b", "first", "d", "new"]);
+        assert_eq!(d.visible_len(), 5);
+        d.undo().unwrap();
+        assert_eq!(d.n_rows(), 4);
+        assert_eq!(d.cell(0, 0), "a");
+        assert_eq!(d.cell(2, 0), "c");
+        assert!(!d.can_undo());
+    }
+
+    #[test]
     fn paste_grows_and_is_single_undo() {
         let mut d = doc_from("a,b\n1,2", true);
         let block = vec![
             vec!["x".to_string(), "y".to_string(), "z".to_string()],
             vec!["p".to_string(), "q".to_string(), "r".to_string()],
         ];
-        d.paste(0, 0, block).unwrap();
+        d.paste(0, 0, block, &Default::default()).unwrap();
         assert_eq!(d.n_rows(), 2);
         assert_eq!(d.n_cols(), 3);
         assert_eq!(d.cell(0, 2), "z");
@@ -3081,6 +3828,18 @@ mod tests {
     }
 
     #[test]
+    fn grid_storage_estimate_includes_row_overhead_and_cannot_wrap() {
+        assert!(row_growth_fits(50, 4));
+        assert!(!row_growth_fits(usize::MAX, 0));
+        assert!(!row_growth_fits(1, usize::MAX));
+        assert!(!row_growth_fits(1_000_000, 100));
+        assert_eq!(
+            grid_bytes(5, 10),
+            (5 * (size_of::<Vec<String>>() + 10 * size_of::<String>())) as u64
+        );
+    }
+
+    #[test]
     fn header_toggle_round_trip() {
         let mut d = doc_from("a,b\n1,2", true);
         assert_eq!(d.headers(), &["a", "b"]);
@@ -3091,6 +3850,66 @@ mod tests {
         d.set_header_mode(true).unwrap();
         assert_eq!(d.headers(), &["a", "b"]);
         assert_eq!(d.n_rows(), 1);
+    }
+
+    #[test]
+    fn header_changes_preserve_history_and_move_only_an_existing_row() {
+        let mut d = doc_from("a,b\n1,2", true);
+        d.set_cell(0, 0, "edited".into()).unwrap();
+        d.set_filter(vec![0]).unwrap();
+        d.set_header_mode(false).unwrap();
+        assert!(d.filter_view().is_none());
+        assert_eq!(d.changes_since_save()[1].kind, "headerMode");
+        assert!(d.get_rows(0, 2).unwrap().dirty[1][0]);
+        d.undo().unwrap();
+        assert_eq!(d.headers(), &["a", "b"]);
+        assert_eq!(d.cell(0, 0), "edited");
+        d.undo().unwrap();
+        assert_eq!(d.cell(0, 0), "1");
+        assert!(!d.is_dirty());
+        d.redo().unwrap();
+        d.redo().unwrap();
+        assert_eq!(d.cell(0, 0), "a");
+        assert_eq!(d.cell(1, 0), "edited");
+
+        let mut empty = Document::new_empty(1, 2, 0);
+        empty.set_header_mode(true).unwrap();
+        empty.undo().unwrap();
+        assert!(!empty.has_header_row());
+        assert_eq!(empty.n_rows(), 0);
+    }
+
+    #[test]
+    fn duplicate_coordinates_in_one_edit_use_the_last_value() {
+        let mut d = doc_from("a,b\n1,2", true);
+        d.set_cells(vec![
+            (0, 0, "second".into()),
+            (0, 0, "1".into()),
+            (0, 1, "last".into()),
+        ])
+        .unwrap();
+        assert_eq!(d.cell(0, 0), "1");
+        assert_eq!(d.cell(0, 1), "last");
+        assert_eq!(d.changes_since_save()[0].cells_affected, 1);
+        d.undo().unwrap();
+        assert_eq!(d.rows()[0], ["1", "2"]);
+    }
+
+    #[test]
+    fn clean_windows_skip_the_dirty_matrix_until_the_first_cell_edit() {
+        let mut d = doc_from("a,b\n1,2\n3,4", true);
+        assert!(d.get_rows(0, 2).unwrap().dirty.is_empty());
+        d.set_cell(1, 0, "new".into()).unwrap();
+        let win = d.get_rows(0, 2).unwrap();
+        assert_eq!(win.dirty, [[false, false], [true, false]]);
+        d.set_filter(vec![1]).unwrap();
+        assert_eq!(d.get_rows(0, 1).unwrap().dirty, [[true, false]]);
+        d.undo().unwrap();
+        assert!(d.get_rows(0, 1).unwrap().dirty.is_empty());
+        d.redo().unwrap();
+        assert_eq!(d.get_rows(0, 1).unwrap().dirty, [[true, false]]);
+        d.mark_saved(None);
+        assert!(d.get_rows(0, 1).unwrap().dirty.is_empty());
     }
 
     #[test]
@@ -3130,6 +3949,101 @@ mod tests {
     }
 
     #[test]
+    fn averages_stay_finite_when_a_sum_overflows() {
+        let doc = doc_from("mass\n1e308\n1e308\n", true);
+        let stats = doc
+            .selection_stats(CellRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 2,
+            })
+            .unwrap();
+        assert_eq!(stats.avg, Some(1e308));
+        assert_eq!(
+            serde_json::to_value(&stats).unwrap()["sum"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            doc.column_summaries().unwrap()[0].numeric.unwrap().mean,
+            1e308
+        );
+    }
+
+    #[test]
+    fn summaries_count_trimmed_distinct_values_across_filters_and_edits() {
+        let mut doc = doc_from("Name,Value\n café ,1\ncafé,1\n, \nCafe,2", true);
+        doc.set_filter(vec![0, 1]).unwrap();
+        let cols = doc.column_summaries().unwrap();
+        assert_eq!((cols[0].count, cols[0].nulls, cols[0].unique), (4, 1, 2));
+        assert_eq!((cols[1].count, cols[1].nulls, cols[1].unique), (4, 1, 2));
+        doc.set_cell(0, 0, "other".to_string()).unwrap();
+        assert_eq!(doc.column_summaries().unwrap()[0].unique, 3);
+        doc.undo().unwrap();
+        assert_eq!(doc.column_summaries().unwrap()[0].unique, 2);
+    }
+
+    #[test]
+    fn grid_kinds_match_summaries_after_edits_filter_undo_and_structure_changes() {
+        let mut d = doc_from("num,flag,date,empty,mixed,text\n1,true,2024-03-01,,1,Bob\n, ,2024-03-02,,x,2\n3,false,,,2,x", true);
+        let check = |doc: &Document| {
+            let summaries = doc.column_summaries().unwrap();
+            let expected: Vec<_> = summaries.iter().map(|c| c.kind).collect();
+            assert_eq!(doc.column_kinds().unwrap(), expected);
+            assert_eq!(doc.column_kinds().unwrap(), expected);
+        };
+        check(&d);
+        assert_eq!(
+            d.column_kinds().unwrap(),
+            [
+                ColumnKind::Number,
+                ColumnKind::Bool,
+                ColumnKind::Date,
+                ColumnKind::Text,
+                ColumnKind::Text,
+                ColumnKind::Text,
+            ]
+        );
+        d.set_filter(vec![0]).unwrap();
+        check(&d);
+        d.clear_filter().unwrap();
+        d.set_cell(0, 0, "not a number".into()).unwrap();
+        check(&d);
+        d.undo().unwrap();
+        check(&d);
+        d.delete_columns(vec![1]).unwrap();
+        check(&d);
+        d.undo().unwrap();
+        check(&d);
+        let blank = doc_from("A,B\n", true);
+        check(&blank);
+    }
+
+    #[test]
+    fn selection_aggregates_sparse_source_columns_in_one_visible_row_window() {
+        let mut d = doc_from(
+            "first,hidden,third,last\n1,1000,4,7\n2,2000,5,8\n3,3000,6,9",
+            true,
+        );
+        d.set_filter(vec![0, 2]).unwrap();
+        let r = CellRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 3,
+        };
+        let stats = d.selection_stats_projected(r, &[0, 2]).unwrap();
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.sum, Some(14.0));
+        assert_eq!(stats.avg, Some(3.5));
+        assert_eq!(stats.min, Some(1.0));
+        assert_eq!(stats.max, Some(6.0));
+        assert!(d.selection_stats_projected(r, &[1, 1]).is_err());
+        assert!(d.selection_stats_projected(r, &[0, 4]).is_err());
+        assert!(d.selection_stats_projected(r, &[2]).is_err());
+    }
+
+    #[test]
     fn selection_stats_numeric_and_text() {
         let d = doc_from("a,b\n10,x\n20,y\n30,z", true);
         // The whole 3x2 selection: 6 cells, 3 numeric (10/20/30).
@@ -3143,7 +4057,7 @@ mod tests {
             .unwrap();
         assert_eq!(stats.count, 6);
         assert_eq!(stats.numeric_count, 3);
-        assert_eq!(stats.sum, 60.0);
+        assert_eq!(stats.sum, Some(60.0));
         assert_eq!(stats.avg, Some(20.0));
         assert_eq!(stats.min, Some(10.0));
         assert_eq!(stats.max, Some(30.0));
@@ -3161,7 +4075,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stats.count, 2);
-        assert_eq!(stats.sum, 3.0);
+        assert_eq!(stats.sum, Some(3.0));
     }
 
     /// Assert that running `mutate` strictly increases the revision.
@@ -3191,7 +4105,8 @@ mod tests {
         });
         assert_bumps(&mut d, "move_column", |d| d.move_column(0, 1).unwrap());
         assert_bumps(&mut d, "paste", |d| {
-            d.paste(0, 0, vec![vec!["p".into()]]).unwrap()
+            d.paste(0, 0, vec![vec!["p".into()]], &Default::default())
+                .unwrap()
         });
         assert_bumps(&mut d, "sort", |d| {
             d.sort(&[SortKey {
@@ -3362,8 +4277,17 @@ mod tests {
             vec!["x".to_string(), String::new()],
             vec![String::new(), "z".to_string()],
         ];
-        d.paste_special(1, 1, block, PasteMode::Overwrite, true, true)
-            .unwrap();
+        d.paste(
+            1,
+            1,
+            block,
+            &crate::paste::PasteOptions {
+                skip_blanks: true,
+                first_row_headers: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(d.headers(), &["a", "NewB", "NewC"]);
         assert_eq!(d.cell(1, 1), "x");
         assert_eq!(d.cell(1, 2), ""); // skipped blank left the (new) cell empty
@@ -3379,8 +4303,16 @@ mod tests {
         // InsertRows mode splices new rows and undoes as one step.
         let mut d = doc_from("a\n1\n2", true);
         let block = vec![vec!["x".to_string()], vec!["y".to_string()]];
-        d.paste_special(1, 0, block, PasteMode::InsertRows, false, false)
-            .unwrap();
+        d.paste(
+            1,
+            0,
+            block,
+            &crate::paste::PasteOptions {
+                mode: PasteMode::InsertRows,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(d.n_rows(), 4);
         assert_eq!(d.cell(1, 0), "x");
         assert_eq!(d.cell(2, 0), "y");
@@ -3392,11 +4324,18 @@ mod tests {
 
     #[test]
     fn skip_blanks_preserves_existing_destination_values() {
-        use crate::paste::PasteMode;
         let mut d = doc_from("a,b\nkeep,old", true);
         let block = vec![vec![String::new(), "new".to_string()]];
-        d.paste_special(0, 0, block, PasteMode::Overwrite, true, false)
-            .unwrap();
+        d.paste(
+            0,
+            0,
+            block,
+            &crate::paste::PasteOptions {
+                skip_blanks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(d.cell(0, 0), "keep", "blank source cell skipped");
         assert_eq!(d.cell(0, 1), "new");
     }
@@ -3406,6 +4345,8 @@ mod tests {
         let mut replacement = doc_from("a\n9", true);
         replacement.set_revision(41);
         assert_eq!(replacement.revision(), 41);
+        assert_eq!(replacement.column_revision(0), 41);
+        assert_eq!(replacement.filter_revision(), 41);
         replacement.set_cell(0, 0, "8".into()).unwrap();
         assert_eq!(replacement.revision(), 42);
     }
@@ -3453,6 +4394,19 @@ mod indexed_tests {
     #[test]
     fn reads_match_editable_document() {
         let (editable, indexed, root) = golden_pair(SAMPLE);
+        assert_eq!(
+            editable.column_kinds().unwrap(),
+            indexed.column_kinds().unwrap()
+        );
+        let range = CellRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        };
+        let totals = indexed.selection_stats_projected(range, &[0, 2]).unwrap();
+        assert_eq!(totals.count, 8);
+        assert_eq!(totals.sum, Some(7.5));
         assert_eq!(indexed.backing_name(), "indexedReadOnly");
         assert!(!indexed.is_editable());
         assert_eq!(indexed.n_rows(), editable.n_rows());
@@ -3464,7 +4418,10 @@ mod indexed_tests {
         let e = editable.get_rows(0, 100).unwrap();
         let i = indexed.get_rows(0, 100).unwrap();
         assert_eq!(e.rows, i.rows);
-        assert!(i.dirty.iter().flatten().all(|&d| !d));
+        assert!(e.records.is_none() && i.records.is_none());
+        assert!(serde_json::to_value(&e).unwrap().get("records").is_none());
+        assert!(i.dirty.is_empty());
+        assert!(e.dirty.is_empty());
 
         // fetch_rows in arbitrary order.
         let want = [3usize, 0, 2];
@@ -3700,6 +4657,99 @@ mod indexed_tests {
     }
 
     #[test]
+    fn view_sort_keeps_filtered_absolute_rows_and_ties_on_both_backings() {
+        let (mut editable, mut indexed, root) =
+            golden_pair("group,qty\nA,10\nB,4\nA,02\nA,2\nB,3\n");
+        let key = |column, descending| SortKey { column, descending };
+        for d in [&mut editable, &mut indexed] {
+            d.set_view_sort(vec![key(0, true), key(1, false)]).unwrap();
+            assert_eq!(d.filter_view().unwrap(), &[4, 1, 2, 3, 0]);
+            d.set_filter(vec![3, 0, 2, 4]).unwrap();
+            assert_eq!(d.filter_view().unwrap(), &[4, 3, 2, 0]);
+            let page = d.get_rows(1, 2).unwrap();
+            assert_eq!(page.records.as_deref(), Some(&[3, 2][..]));
+            assert_eq!(page.rows[0][1], "2");
+            assert_eq!(page.rows[1][1], "02");
+            assert!(!d.is_dirty());
+            assert!(!d.can_undo());
+        }
+        drop(indexed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn indexed_sort_preserves_typed_key_order_and_duplicate_filter_positions() {
+        use crate::schema::{ColumnSchema, LogicalType};
+        let (mut editable, mut indexed, root) = golden_pair(
+            "tag,n,date\né,9007199254740993,31.12.2023\n猫,9007199254740992,31.12.2023\n\
+             x,9,02.01.2024\ny,3,NA\nz,5,bad\n🦀,9007199254740992,31.12.2023\n",
+        );
+        let key = |column, descending| SortKey { column, descending };
+        for d in [&mut editable, &mut indexed] {
+            let mut date = ColumnSchema::new(d.column_ids()[2].clone(), "date", LogicalType::Date);
+            date.input_formats = Some(vec!["%d.%m.%Y".into()]);
+            date.null_tokens = vec!["NA".into()];
+            d.set_column_schema(date);
+            d.set_column_schema(ColumnSchema::new(
+                d.column_ids()[1].clone(),
+                "n",
+                LogicalType::Integer,
+            ));
+            d.set_filter(vec![5, 4, 1, 0, 2, 5, 3]).unwrap();
+            d.set_view_sort(vec![key(2, false), key(1, true)]).unwrap();
+            assert_eq!(d.filter_view().unwrap(), &[3, 0, 5, 1, 5, 2, 4]);
+            d.set_view_sort(vec![key(1, false), key(0, false)]).unwrap();
+            assert_eq!(d.filter_view().unwrap(), &[3, 4, 2, 1, 5, 5, 0]);
+            d.set_filter(Vec::new()).unwrap();
+            assert_eq!(d.filter_view(), Some([].as_slice()));
+        }
+        drop(indexed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn indexed_sort_reads_even_a_single_filtered_row_and_rolls_back_on_error() {
+        let (_, mut d, root) = golden_pair(SAMPLE);
+        d.set_filter(vec![1]).unwrap();
+        let revision = d.revision();
+        std::fs::write(root.join("data.csv"), b"changed\n").unwrap();
+        let result = d.set_view_sort(vec![SortKey {
+            column: 0,
+            descending: false,
+        }]);
+        assert!(result.is_err());
+        assert_eq!(d.revision(), revision);
+        assert!(!d.view_sorted());
+        assert_eq!(d.filter_view().unwrap(), &[1]);
+        drop(d);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn impossible_streamed_sort_capacities_fail_before_reading() {
+        struct Huge(usize);
+        impl VirtualRows for Huge {
+            fn n_rows(&self) -> usize {
+                self.0
+            }
+            fn read_rows(&self, _: usize, _: usize) -> AppResult<Vec<Vec<String>>> {
+                panic!("cannot reserve the sort buffers")
+            }
+        }
+        for n in [usize::MAX, usize::MAX / 2] {
+            let mut d =
+                Document::from_virtual(1, "big".into(), vec!["x".into()], Box::new(Huge(n)));
+            let key = SortKey {
+                column: 0,
+                descending: false,
+            };
+            assert!(d.set_view_sort(vec![key; 2]).is_err());
+            assert!(!d.view_sorted());
+            assert_eq!(d.filter_view(), None);
+        }
+    }
+
+    #[test]
     fn every_mutation_is_rejected_read_only() {
         let (_, mut d, root) = golden_pair(SAMPLE);
         let is_read_only = |r: AppResult<()>| matches!(r, Err(AppError::ReadOnly));
@@ -3712,7 +4762,12 @@ mod indexed_tests {
         assert!(is_read_only(d.delete_columns(vec![0])));
         assert!(is_read_only(d.rename_column(0, "renamed".into())));
         assert!(is_read_only(d.move_column(0, 1)));
-        assert!(is_read_only(d.paste(0, 0, vec![vec!["p".into()]])));
+        assert!(is_read_only(d.paste(
+            0,
+            0,
+            vec![vec!["p".into()]],
+            &Default::default()
+        )));
         assert!(is_read_only(d.replace_columns(vec![0], 0, Vec::new())));
         assert!(is_read_only(d.sort(&[SortKey {
             column: 0,
@@ -3726,6 +4781,42 @@ mod indexed_tests {
         assert!(!d.meta().dirty);
         drop(d);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_virtual_reads_preserve_the_previous_view_and_backing() {
+        struct Unavailable;
+        impl VirtualRows for Unavailable {
+            fn n_rows(&self) -> usize {
+                2
+            }
+            fn read_rows(&self, _: usize, _: usize) -> AppResult<Vec<Vec<String>>> {
+                Err(AppError::invalid("database changed"))
+            }
+        }
+        let mut d =
+            Document::from_virtual(1, "test".into(), vec!["a".into()], Box::new(Unavailable));
+        assert!(d.make_editable(vec![vec!["a".into()]]).is_err());
+        assert!(d.make_editable(vec![vec![], vec![]]).is_err());
+        assert!(!d.is_editable());
+        d.set_filter(vec![0]).unwrap();
+        let key = SortKey {
+            column: 0,
+            descending: false,
+        };
+        let rev = d.revision();
+        assert!(d.set_view_sort(vec![key.clone()]).is_err());
+        assert!(!d.meta().view_sorted);
+        assert_eq!(d.filter_view(), Some([0].as_slice()));
+        assert_eq!(d.revision(), rev);
+        d.set_filter(vec![]).unwrap();
+        d.set_view_sort(vec![key]).unwrap();
+        let rev = d.revision();
+        assert!(d.set_filter(vec![1]).is_err());
+        assert_eq!(d.filter_rows, Some(vec![]));
+        assert!(d.clear_filter().is_err());
+        assert!(d.meta().filtered);
+        assert_eq!(d.revision(), rev);
     }
 
     #[test]
@@ -3816,7 +4907,13 @@ mod f15_tests {
         // a later edit inside the added column blocks the inverse revert
         // (which could not restore that edit on undo).
         let mut d = doc("a\n1\n");
-        d.paste(0, 0, vec![vec!["p1".into(), "p2".into()]]).unwrap();
+        d.paste(
+            0,
+            0,
+            vec![vec!["p1".into(), "p2".into()]],
+            &Default::default(),
+        )
+        .unwrap();
         d.set_cells(vec![(0, 1, "later".into())]).unwrap();
 
         let changes = d.changes_since_save();
@@ -3851,6 +4948,121 @@ mod f15_tests {
     }
 
     #[test]
+    fn branching_after_undo_keeps_the_saved_values_for_column_and_full_reverts() {
+        let mut d = doc("a,b\n1,2\n");
+        d.set_cell(0, 0, "kept".into()).unwrap();
+        d.set_cell(0, 1, "saved".into()).unwrap();
+        d.mark_saved(None);
+        d.undo().unwrap();
+        d.set_cell(0, 1, "new".into()).unwrap();
+        assert!(d.is_dirty());
+        assert!(!d.saved_in_redo_branch());
+        let changes = d.changes_since_save();
+        assert_eq!(changes[0].sample[0].old, "saved");
+        assert!(!changes[0].revertible);
+        d.revert_column_edits(1).unwrap();
+        assert_eq!(d.rows()[0], ["kept", "saved"]);
+        d.undo().unwrap();
+        assert_eq!(d.cell(0, 1), "new");
+        d.revert_all_changes().unwrap();
+        assert_eq!(d.rows()[0], ["kept", "saved"]);
+        d.undo().unwrap();
+        d.undo().unwrap();
+        assert!(d.is_dirty());
+        assert!(!d.changes_since_save().is_empty());
+        d.undo().unwrap();
+        assert_eq!(d.rows()[0], ["1", "2"]);
+        d.revert_all_changes().unwrap();
+        assert_eq!(d.rows()[0], ["kept", "saved"]);
+        d.undo().unwrap();
+        assert_eq!(d.rows()[0], ["1", "2"]);
+    }
+
+    #[test]
+    fn branching_revert_restores_saved_structure_through_multiple_forks() {
+        let mut d = doc("a,b\n1,2\n3,4\n");
+        d.delete_rows(vec![0]).unwrap();
+        d.insert_rows(1, 1).unwrap();
+        d.set_cell(1, 0, "saved".into()).unwrap();
+        d.mark_saved(None);
+        d.set_cell(0, 0, "later".into()).unwrap();
+        d.undo().unwrap();
+        d.undo().unwrap();
+        d.set_cell(0, 0, "branch".into()).unwrap();
+        for _ in 0..3 {
+            d.undo().unwrap();
+        }
+        d.delete_rows(vec![1]).unwrap();
+        assert!(d.revert_column_edits(0).is_err());
+        d.revert_all_changes().unwrap();
+        assert_eq!(d.rows(), &[vec!["3", "4"], vec!["saved", ""]]);
+        d.undo().unwrap();
+        assert_eq!(d.rows(), &[vec!["1", "2"]]);
+        d.mark_saved(None);
+        assert!(!d.is_dirty());
+        assert!(d.changes_since_save().is_empty());
+        d.redo().unwrap();
+        d.revert_all_changes().unwrap();
+        assert_eq!(d.rows(), &[vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn selective_reversal_of_a_fork_restore_never_discards_later_header_row_edits() {
+        let mut d = doc("a\n1\n");
+        d.set_header_mode(false).unwrap();
+        d.mark_saved(None);
+        d.undo().unwrap();
+        d.set_cell(0, 0, "fork".into()).unwrap();
+        d.undo().unwrap();
+        d.revert_all_changes().unwrap();
+        d.set_cell(0, 0, "later".into()).unwrap();
+        let changes = d.changes_since_save();
+        assert!(!changes[1].revertible);
+        assert!(d.revert_stack_op(changes[1].id).is_err());
+        assert_eq!(d.cell(0, 0), "later");
+        d.undo().unwrap();
+        assert_eq!(d.cell(0, 0), "a");
+    }
+
+    #[test]
+    fn fork_report_counts_all_changes_but_samples_only_the_first_ten() {
+        let mut d = doc("a\n1\n");
+        for i in 2..=21 {
+            d.set_cell(0, 0, i.to_string()).unwrap();
+        }
+        d.mark_saved(None);
+        for _ in 0..20 {
+            d.undo().unwrap();
+        }
+        d.set_cell(0, 0, "fork".into()).unwrap();
+        let changes = d.changes_since_save();
+        assert_eq!(changes[0].cells_affected, 20);
+        assert_eq!(changes[0].sample.len(), 10);
+        assert_eq!(changes[0].sample[0].old, "21");
+        assert_eq!(changes[0].sample[9].new, "11");
+    }
+
+    #[test]
+    fn repeated_revert_all_does_not_duplicate_the_whole_undo_history() {
+        let mut d = doc("a\n1\n");
+        for n in 2..12 {
+            d.set_cell(0, 0, n.to_string()).unwrap();
+            d.revert_all_changes().unwrap();
+            assert_eq!(d.cell(0, 0), "1");
+            assert!(
+                d.revert_all_changes().is_err(),
+                "a second revert is a no-op"
+            );
+            let EditOp::Composite(ops) = d.undo_stack.last().unwrap() else {
+                panic!()
+            };
+            assert_eq!(ops.len(), 1);
+        }
+        d.undo().unwrap();
+        assert_eq!(d.cell(0, 0), "11");
+    }
+
+    #[test]
     fn revert_one_cell_leaves_unrelated_edits_alone() {
         let mut d = doc("a,b\n1,2\n");
         d.set_cells(vec![(0, 0, "X".into()), (0, 1, "Y".into())])
@@ -3862,6 +5074,34 @@ mod f15_tests {
         // The revert is itself undoable.
         d.undo().unwrap();
         assert_eq!(d.cell(0, 0), "X");
+    }
+
+    #[test]
+    fn undoing_selective_revert_restores_overlapping_later_edits() {
+        let mut d = doc("a\n1\n");
+        d.set_cell(0, 0, "first".into()).unwrap();
+        d.set_cell(0, 0, "later".into()).unwrap();
+        let id = d.changes_since_save()[0].id;
+        d.revert_stack_op(id).unwrap();
+        assert_eq!(d.cell(0, 0), "1");
+        d.undo().unwrap();
+        assert_eq!(d.cell(0, 0), "later");
+    }
+
+    #[test]
+    fn structural_revert_cannot_destroy_newer_edits_in_existing_cells() {
+        let mut d = doc("a\n1\n");
+        d.paste(
+            0,
+            0,
+            vec![vec!["p1".into(), "p2".into()]],
+            &Default::default(),
+        )
+        .unwrap();
+        d.set_cell(0, 0, "later".into()).unwrap();
+        assert!(!d.changes_since_save()[0].revertible);
+        assert!(d.revert_stack_op(d.changes_since_save()[0].id).is_err());
+        assert_eq!(d.cell(0, 0), "later");
     }
 
     #[test]
@@ -4015,6 +5255,233 @@ mod f16_tests {
     }
 
     #[test]
+    fn recovery_spans_undo_and_redo_across_a_saved_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("undo.journal");
+        let mut live = doc("a,b\n1,2\n3,4\n5,6\n");
+        let writer = JournalWriter::create(path.clone(), &live.journal_header()).unwrap();
+        live.attach_journal(writer);
+        live.delete_rows(vec![1, 2]).unwrap();
+        live.set_cell(0, 1, "X".into()).unwrap();
+        live.mark_saved(None);
+        live.reset_journal_baseline();
+        live.undo().unwrap();
+        live.undo().unwrap();
+        let mut recovered = doc("a,b\n1,X\n");
+        recovered
+            .replay_journal_records(&read_journal(&path).unwrap().1)
+            .unwrap();
+        assert_eq!(recovered.rows(), live.rows());
+        assert!(recovered.is_dirty());
+        live.redo().unwrap();
+        live.redo().unwrap();
+        let mut recovered = doc("a,b\n1,X\n");
+        recovered
+            .replay_journal_records(&read_journal(&path).unwrap().1)
+            .unwrap();
+        assert_eq!(recovered.rows(), live.rows());
+        assert!(!recovered.is_dirty());
+    }
+
+    #[test]
+    fn recovery_keeps_the_new_branch_when_undo_crosses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("branch.journal");
+        let mut live = doc("a\n1\n");
+        let writer = JournalWriter::create(path.clone(), &live.journal_header()).unwrap();
+        live.attach_journal(writer);
+        live.set_cell(0, 0, "2".into()).unwrap();
+        live.set_cell(0, 0, "3".into()).unwrap();
+        live.mark_saved(None);
+        live.reset_journal_baseline();
+        live.undo().unwrap();
+        live.set_cell(0, 0, "4".into()).unwrap();
+        live.undo().unwrap();
+        live.undo().unwrap();
+        live.redo().unwrap();
+        live.redo().unwrap();
+        let mut recovered = doc("a\n3\n");
+        recovered
+            .replay_journal_records(&read_journal(&path).unwrap().1)
+            .unwrap();
+        assert_eq!(recovered.cell(0, 0), "4");
+        live.revert_all_changes().unwrap();
+        let mut recovered = doc("a\n3\n");
+        recovered
+            .replay_journal_records(&read_journal(&path).unwrap().1)
+            .unwrap();
+        assert_eq!(live.cell(0, 0), "3");
+        assert_eq!(recovered.rows(), live.rows());
+        recovered.undo().unwrap();
+        assert_eq!(recovered.cell(0, 0), "4");
+    }
+
+    #[test]
+    fn journal_keeps_header_changes_and_their_following_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.journal");
+        let mut live = doc("a,b\n1,2\n");
+        let writer = JournalWriter::create(path.clone(), &live.journal_header()).unwrap();
+        live.attach_journal(writer);
+        live.set_header_mode(false).unwrap();
+        live.set_cell(0, 1, "renamed".into()).unwrap();
+        let change = &live.changes_since_save()[0];
+        assert!(!change.revertible);
+        assert!(live.revert_stack_op(change.id).is_err());
+        live.set_header_mode(true).unwrap();
+        let mut recovered = doc("a,b\n1,2\n");
+        recovered
+            .replay_journal_records(&read_journal(&path).unwrap().1)
+            .unwrap();
+        assert_eq!(recovered.headers(), &["a", "renamed"]);
+        assert_eq!(recovered.rows(), live.rows());
+        recovered.undo().unwrap();
+        assert_eq!(recovered.cell(0, 1), "renamed");
+        recovered.undo().unwrap();
+        recovered.undo().unwrap();
+        assert_eq!(recovered.headers(), &["a", "b"]);
+        assert!(!recovered.is_dirty());
+    }
+
+    #[test]
+    fn recovery_can_redo_an_edit_that_predates_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redo.journal");
+        let mut live = doc("a\n1\n");
+        let writer = JournalWriter::create(path.clone(), &live.journal_header()).unwrap();
+        live.attach_journal(writer);
+        live.set_cell(0, 0, "X".into()).unwrap();
+        live.undo().unwrap();
+        live.mark_saved(None);
+        live.reset_journal_baseline();
+        live.redo().unwrap();
+        let mut recovered = doc("a\n1\n");
+        recovered
+            .replay_journal_records(&read_journal(&path).unwrap().1)
+            .unwrap();
+        assert_eq!(recovered.rows(), live.rows());
+    }
+
+    #[test]
+    fn corrupt_structural_edits_are_rejected_before_replay() {
+        for op in [
+            EditOp::SortRows { order: vec![0, 0] },
+            EditOp::DeleteRows {
+                removed: vec![(1, vec!["x".into()]), (1, vec!["y".into()])],
+            },
+            EditOp::InsertRows {
+                at: 1,
+                count: usize::MAX,
+            },
+            EditOp::Inverse(Box::new(EditOp::InsertRows {
+                at: 1,
+                count: usize::MAX,
+            })),
+            EditOp::DeleteColumns {
+                removed: vec![RemovedColumn {
+                    index: 0,
+                    header: "a".into(),
+                    values: vec![],
+                    id: "c0".into(),
+                }],
+            },
+        ] {
+            let mut rows = 2;
+            let mut cols = 1;
+            assert!(
+                !Document::op_bounds_ok(&op, &mut rows, &mut cols, false),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_column_baselines_omit_defaults_and_retain_reorders() {
+        let mut live = doc("a,b,c\n1,2,3\n");
+        let header = serde_json::to_value(live.journal_header()).unwrap();
+        assert!(header.get("columnIds").is_none());
+        assert!(header.get("nextColumnId").is_none());
+        live.move_column(2, 0).unwrap();
+        let moved = live.journal_header();
+        assert!(moved.next_column_id.is_none());
+        let mut recovered = doc("c,a,b\n3,1,2\n");
+        recovered.restore_journal_columns(&moved).unwrap();
+        assert_eq!(recovered.column_ids(), live.column_ids());
+        recovered.insert_column(3, "next".into()).unwrap();
+        assert_eq!(recovered.column_ids(), ["c2", "c0", "c1", "c3"]);
+    }
+
+    #[test]
+    fn journal_column_baselines_reject_invalid_ids_and_counters_before_replay() {
+        let mut recovered = doc("a,b\n1,2\n");
+        for (ids, next) in [
+            (vec!["c0"], 2),
+            (vec!["c0", "c0"], 2),
+            (vec!["c0", "c01"], 2),
+            (vec!["c0", "c+1"], 2),
+            (vec!["c0", "c3"], 3),
+            (vec!["c0", "bad"], 2),
+            (vec!["c0", "c1"], 1),
+            (vec!["c0", "c1"], u64::MAX),
+        ] {
+            let mut header = recovered.journal_header();
+            header.column_ids = Some(ids.into_iter().map(String::from).collect());
+            header.next_column_id = Some(next);
+            assert!(recovered.restore_journal_columns(&header).is_err());
+            assert_eq!(recovered.column_ids(), ["c0", "c1"]);
+            assert_eq!(recovered.next_column_id, 2);
+        }
+    }
+
+    #[test]
+    fn legacy_column_ids_are_unique_and_stable_after_replay_undo_and_redo() {
+        // Old journals had no saved IDs. The surviving column already got
+        // c0 from the parser, and even older operations had no ID at all.
+        let mut recovered = doc("b\n2\n");
+        let op = serde_json::json!({"Composite": [
+            {"Inverse": {"DeleteColumns": {"removed": [
+                {"index":0,"header":"a","values":["1"],"id":"c0"},
+                {"index":2,"header":"c","values":["3"],"id":"c7"}
+            ]}}},
+            {"InsertColumn": {"at":3,"name":"legacy"}}
+        ]});
+        recovered
+            .replay_journal_records(&[crate::journal::JournalRecord::Op { op }])
+            .unwrap();
+        let ids = recovered.column_ids().to_vec();
+        assert_eq!(ids, ["c1", "c0", "c7", "c8"]);
+        assert_eq!(recovered.rows()[0], ["1", "2", "3", ""]);
+        recovered.undo().unwrap();
+        assert_eq!(recovered.column_ids(), ["c0"]);
+        recovered.redo().unwrap();
+        assert_eq!(recovered.column_ids(), ids);
+        recovered.insert_column(4, "next".into()).unwrap();
+        assert_eq!(recovered.column_ids()[4], "c9");
+    }
+
+    #[test]
+    fn journal_column_counter_cannot_wrap_during_a_multi_column_edit() {
+        let mut recovered = doc("a\n1\n");
+        let mut header = recovered.journal_header();
+        header.next_column_id = Some(u64::MAX - 2);
+        recovered.restore_journal_columns(&header).unwrap();
+        assert!(recovered
+            .replace_columns(
+                vec![0],
+                0,
+                vec![
+                    ("x".into(), vec!["2".into()]),
+                    ("y".into(), vec!["3".into()])
+                ]
+            )
+            .is_err());
+        assert_eq!(recovered.headers(), ["a"]);
+        recovered.insert_column(1, "last".into()).unwrap();
+        assert!(recovered.insert_column(2, "too many".into()).is_err());
+        assert_eq!(recovered.n_cols(), 2);
+    }
+
+    #[test]
     fn saving_resets_the_journal_and_replaying_it_is_a_noop() {
         let dir = tempfile::tempdir().unwrap();
         let journal_path = dir.path().join("s.journal");
@@ -4117,6 +5584,8 @@ mod f12_tests {
             .replay_journal_records(&[crate::journal::JournalRecord::Op { op: op_json }])
             .unwrap();
         assert_eq!(recovered.meta().column_ids, live.meta().column_ids);
+        recovered.insert_column(0, "another".into()).unwrap();
+        assert_eq!(recovered.column_ids(), &["c3", "c0", "c2", "c1"]);
     }
 
     #[test]

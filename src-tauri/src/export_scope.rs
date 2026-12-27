@@ -9,11 +9,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::document::Document;
 use crate::dto::{
-    ExportManifest, ExportOptions, ExportOptionsEcho, ExportScope, ManifestOutput, ScopeCounts,
-    SplitOptions,
+    BackupPolicy, ExportManifest, ExportOptions, ExportOptionsEcho, ExportScope, ManifestOutput,
+    ScopeCounts, SplitOptions,
 };
 use crate::error::{AppError, AppResult};
 use crate::job::JobCtx;
@@ -79,7 +80,9 @@ pub fn resolve_scope(doc: &Document, scope: &ExportScope) -> AppResult<ResolvedS
             if rect.width == 0 || rect.height == 0 {
                 return Err(AppError::invalid("selection is empty"));
             }
-            if rect.x.saturating_add(rect.width) > doc.n_cols() {
+            if rect.x.saturating_add(rect.width) > doc.n_cols()
+                || rect.y.saturating_add(rect.height) > doc.visible_len()
+            {
                 return Err(AppError::invalid("selected range is out of range"));
             }
             let rows = (rect.y..rect.y + rect.height)
@@ -190,13 +193,7 @@ pub fn plan_outputs(
             let mut outputs = Vec::with_capacity(order.len());
             for value in order {
                 let group_rows = groups.remove(&value).unwrap_or_default();
-                let base_label = sanitize_filename_part(&value);
-                let mut label = base_label.clone();
-                let mut n = 1usize;
-                while !taken.insert(label.clone()) {
-                    n += 1;
-                    label = format!("{base_label}-{n}");
-                }
+                let label = unique_filename_part(&value, &mut taken);
                 outputs.push(PlannedOutput {
                     path: derived_path(base, &label),
                     rows: group_rows,
@@ -205,6 +202,22 @@ pub fn plan_outputs(
             Ok(outputs)
         }
     }
+}
+
+/// The output directory may ignore case (Windows) or Unicode normalization
+/// (macOS). Reserve equivalent spellings too.
+pub(crate) fn unique_filename_part(
+    value: &str,
+    taken: &mut std::collections::HashSet<String>,
+) -> String {
+    let base = sanitize_filename_part(value);
+    let mut label = base.clone();
+    let mut n = 1usize;
+    while !taken.insert(label.to_uppercase().nfc().collect()) {
+        n += 1;
+        label = format!("{base}-{n}");
+    }
+    label
 }
 
 /// `data.csv` + chunks -> `data-001.csv`, `data-002.csv`, … (zero-padded to
@@ -285,6 +298,36 @@ pub fn sanitize_filename_part(value: &str) -> String {
 
 // ----- writing -----------------------------------------------------------------
 
+/// A user chooses the base path, but never confirms replacement of every
+/// generated file. Check the whole set before writing any part of it.
+pub(crate) fn protect_generated_paths<'a>(
+    source: Option<&Path>,
+    outputs: impl Iterator<Item = (&'a Path, BackupPolicy)>,
+) -> AppResult<()> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    if !source.try_exists()? {
+        return Ok(());
+    }
+    let source = source.canonicalize()?;
+    for (path, backup) in outputs {
+        if !path.try_exists()? {
+            continue;
+        }
+        let replaces_source = path.canonicalize()? == source || {
+            let bak = save::bak_path(path);
+            backup == BackupPolicy::Single && bak.try_exists()? && bak.canonicalize()? == source
+        };
+        if replaces_source {
+            return Err(AppError::invalid(
+                "a generated export file would overwrite the source — choose another name or folder",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A writer that hashes everything passing through it (for the manifest).
 struct HashingWriter<W> {
     inner: W,
@@ -303,8 +346,8 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// Stream every planned output through the atomic-write pipeline, then write
-/// the manifest (also atomically) when requested. Returns the manifest data.
+/// Stream each output to a temporary file. Publish a split or an export with
+/// a manifest only after every file is ready, including any backups.
 pub fn run_export(
     doc: &Document,
     base: &Path,
@@ -314,25 +357,41 @@ pub fn run_export(
     write_manifest: bool,
     ctx: &JobCtx,
 ) -> AppResult<ExportManifest> {
+    ctx.check()?;
     let resolved = resolve_scope(doc, scope)?;
     let outputs = plan_outputs(doc, base, &resolved, split)?;
+    let manifest_dest = write_manifest.then(|| manifest_path(base));
+    if write_manifest || !matches!(split, SplitOptions::None) {
+        protect_generated_paths(
+            doc.path.as_deref(),
+            outputs
+                .iter()
+                .map(|o| o.path.as_path())
+                .filter(|&path| path != base)
+                .chain(manifest_dest.as_deref())
+                .map(|path| (path, options.backup)),
+        )?;
+    }
     ctx.set_total(resolved.rows.len() as u64);
 
+    let grouped = outputs.len() > 1 || write_manifest;
+    let mut staged = save::ExportSet::default();
     let mut recorded = Vec::with_capacity(outputs.len());
     for (i, output) in outputs.iter().enumerate() {
+        ctx.check()?;
         ctx.set_part((i + 1) as u32);
-        let mut hash_hex = String::new();
-        save::atomic_write(&output.path, options.backup, |file| {
+        let mut writer = save::AtomicWriter::create(&output.path, options.backup)?;
+        let hash_hex = {
             let mut hashing = HashingWriter {
-                inner: file,
+                inner: writer.file_mut(),
                 hasher: Sha256::new(),
             };
             // F17: *.gz outputs stream through gzip INSIDE the hasher, so
             // the manifest hash covers the exact bytes on disk.
-            let bytes = if crate::archive::is_gzip_path(&output.path) {
+            if crate::archive::is_gzip_path(&output.path) {
                 let mut encoder =
                     flate2::write::GzEncoder::new(&mut hashing, flate2::Compression::default());
-                let bytes = export::write_view(
+                export::write_view(
                     doc,
                     &output.rows,
                     &resolved.cols,
@@ -341,7 +400,6 @@ pub fn run_export(
                     Some(ctx),
                 )?;
                 encoder.finish()?;
-                bytes
             } else {
                 export::write_view(
                     doc,
@@ -350,11 +408,16 @@ pub fn run_export(
                     options,
                     &mut hashing,
                     Some(ctx),
-                )?
-            };
-            hash_hex = format!("{:x}", hashing.hasher.finalize());
-            Ok(bytes)
-        })?;
+                )?;
+            }
+            format!("{:x}", hashing.hasher.finalize())
+        };
+        ctx.check()?;
+        if grouped {
+            staged.stage(writer)?;
+        } else {
+            writer.commit()?;
+        }
         recorded.push(ManifestOutput {
             file_name: output
                 .path
@@ -379,14 +442,16 @@ pub fn run_export(
         outputs: recorded,
     };
 
-    if write_manifest {
+    if let Some(manifest_path) = manifest_dest {
+        ctx.check()?;
         let json = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| AppError::Other(format!("manifest serialization failed: {e}")))?;
-        let manifest_path = manifest_path(base);
-        save::atomic_write(&manifest_path, options.backup, |file| {
-            file.write_all(&json)?;
-            Ok(json.len() as u64)
-        })?;
+        let mut writer = save::AtomicWriter::create(&manifest_path, options.backup)?;
+        writer.file_mut().write_all(&json)?;
+        staged.stage(writer)?;
+    }
+    if grouped {
+        staged.commit(ctx)?;
     }
 
     Ok(manifest)
@@ -513,6 +578,20 @@ mod tests {
     }
 
     #[test]
+    fn selected_range_rejects_overflow_before_building_rows() {
+        let d = doc_from("a\n1", true);
+        let scope = ExportScope::SelectedRange {
+            rect: CellRect {
+                x: 0,
+                y: 1,
+                width: 1,
+                height: usize::MAX,
+            },
+        };
+        assert!(resolve_scope(&d, &scope).is_err());
+    }
+
+    #[test]
     fn max_rows_split_never_duplicates_or_omits() {
         let d = doc_from("n\n0\n1\n2\n3\n4\n5\n6", true);
         let resolved = resolve_scope(&d, &ExportScope::All).unwrap();
@@ -621,6 +700,45 @@ mod tests {
     }
 
     #[test]
+    fn group_split_reserves_case_and_unicode_equivalent_names() {
+        let d = doc_from(
+            "region,v\nEast,1\neast,2\nEAST-2,3\ncafé,4\ncafe\u{301},5",
+            true,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_registry, ctx) = ctx();
+        let manifest = run_export(
+            &d,
+            &dir.path().join("out.csv"),
+            &options(),
+            &ExportScope::All,
+            &SplitOptions::GroupByColumn { column: 0 },
+            false,
+            &ctx,
+        )
+        .unwrap();
+        let names: Vec<_> = manifest
+            .outputs
+            .iter()
+            .map(|o| o.file_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "out-East.csv",
+                "out-east-2.csv",
+                "out-EAST-2-2.csv",
+                "out-café.csv",
+                "out-cafe\u{301}-2.csv"
+            ]
+        );
+        for output in manifest.outputs {
+            let bytes = std::fs::read(dir.path().join(output.file_name)).unwrap();
+            assert_eq!(output.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        }
+    }
+
+    #[test]
     fn sanitizer_produces_cross_platform_names() {
         assert_eq!(sanitize_filename_part("north/south"), "north_south");
         assert_eq!(
@@ -679,6 +797,39 @@ mod tests {
     }
 
     #[test]
+    fn split_export_checks_all_generated_paths_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv = "n\n0\n1\n2\n";
+        let base = dir.path().join("parts.csv");
+        let mut d = doc_from(csv, true);
+        let mut opts = options();
+        opts.backup = BackupPolicy::Single;
+        let second = dir.path().join("parts-002.csv");
+        for source in [
+            second.clone(),
+            save::bak_path(&second),
+            manifest_path(&base),
+        ] {
+            std::fs::write(&second, "prior output").unwrap();
+            std::fs::write(&source, csv).unwrap();
+            d.path = Some(source.clone());
+            let (_r, ctx) = ctx();
+            let result = run_export(
+                &d,
+                &base,
+                &opts,
+                &ExportScope::All,
+                &SplitOptions::MaxRows { rows_per_file: 1 },
+                true,
+                &ctx,
+            );
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), csv);
+            assert!(!dir.path().join("parts-001.csv").exists());
+        }
+    }
+
+    #[test]
     fn split_export_writes_each_part_and_hashes_match() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("parts.csv");
@@ -710,6 +861,112 @@ mod tests {
             total_rows += output.rows;
         }
         assert_eq!(total_rows, 5, "no duplicated or omitted rows");
+    }
+
+    #[test]
+    fn a_late_encoding_error_preserves_prior_parts_and_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("parts.csv");
+        let first = dir.path().join("parts-001.csv");
+        let backup = save::bak_path(&first);
+        std::fs::write(&first, "prior part").unwrap();
+        std::fs::write(&backup, "prior backup").unwrap();
+        let d = doc_from("n\none\ntwo\n⚡", true);
+        let mut opts = options();
+        opts.encoding = "windows-1252".into();
+        opts.backup = BackupPolicy::Single;
+        let (_r, ctx) = ctx();
+        let result = run_export(
+            &d,
+            &base,
+            &opts,
+            &ExportScope::All,
+            &SplitOptions::MaxRows { rows_per_file: 1 },
+            true,
+            &ctx,
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be represented"));
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "prior part");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "prior backup");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cancelling_after_one_part_preserves_every_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("parts.csv");
+        let first = dir.path().join("parts-001.csv");
+        std::fs::write(&first, "prior part").unwrap();
+        let d = doc_from("n\none\ntwo", true);
+        let registry = std::sync::Arc::new(JobRegistry::default());
+        let cancel = std::sync::Arc::clone(&registry);
+        let ctx = registry.begin("export", Some(1), move |event| {
+            if let crate::job::JobEvent::Progress(p) = event {
+                if p.part == Some(1) && p.processed == 1 {
+                    cancel.cancel(p.job_id);
+                }
+            }
+        });
+        let result = run_export(
+            &d,
+            &base,
+            &options(),
+            &ExportScope::All,
+            &SplitOptions::MaxRows { rows_per_file: 1 },
+            true,
+            &ctx,
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "prior part");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_manifest_publication_preserves_the_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("out.csv");
+        std::fs::write(&base, "prior output").unwrap();
+        std::fs::create_dir(manifest_path(&base)).unwrap();
+        let d = doc_from("n\none\ntwo", true);
+        let (_r, ctx) = ctx();
+        assert!(run_export(
+            &d,
+            &base,
+            &options(),
+            &ExportScope::All,
+            &SplitOptions::None,
+            true,
+            &ctx,
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(base).unwrap(), "prior output");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cancelled_empty_split_preserves_an_existing_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cancel.csv");
+        let prior = manifest_path(&base);
+        std::fs::write(&prior, "previous manifest").unwrap();
+        let mut d = doc_from("n\n1\n2\n3", true);
+        d.set_filter(Vec::new()).unwrap();
+        let (registry, ctx) = ctx();
+        registry.cancel(ctx.id);
+        let result = run_export(
+            &d,
+            &base,
+            &options(),
+            &ExportScope::VisibleRows,
+            &SplitOptions::MaxRows { rows_per_file: 1 },
+            true,
+            &ctx,
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_eq!(std::fs::read_to_string(prior).unwrap(), "previous manifest");
     }
 
     #[test]

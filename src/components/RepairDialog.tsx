@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { parseNullTokens, repairApplyLabel, repairIsNoop } from "../lib/repair";
 import * as api from "../lib/tauri";
@@ -31,7 +31,7 @@ const DEFAULT_TOKENS = "NA, N/A, null, NULL, -, ?";
  */
 export function RepairDialog({ onClose }: { onClose: () => void }) {
   const meta = useActiveMeta();
-  const refresh = useStore((s) => s.refreshActiveDoc);
+  const applyUpdate = useStore((s) => s.applyDocumentUpdate);
   const selectedCols = useStore((s) => s.selectedCols);
   const selectedRows = useStore((s) => s.selectedRows);
 
@@ -46,16 +46,32 @@ export function RepairDialog({ onClose }: { onClose: () => void }) {
   const [extrapolate, setExtrapolate] = useState(false);
   const [threshold, setThreshold] = useState(0.5);
   const [preview, setPreview] = useState<RepairPreview | null>(null);
+  const previewRequest = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
 
   // Any input change invalidates the current preview.
   useEffect(() => {
+    previewRequest.current += 1;
     setPreview(null);
-  }, [op, columns, scopeKind, tokens, constant, groupColumns, extrapolate, threshold]);
+    return () => {
+      previewRequest.current += 1;
+    };
+  }, [
+    meta?.id,
+    op,
+    columns,
+    scopeKind,
+    selectedRows,
+    tokens,
+    constant,
+    groupColumns,
+    extrapolate,
+    threshold,
+  ]);
 
   if (!meta) return null;
-  const readOnly = meta.backing === "indexedReadOnly";
+  const readOnly = meta.backing === "indexedReadOnly" || !!meta.follow;
   const headers = meta.headers.map((h, i) => h || `Column ${i + 1}`);
   const removal = op === "removeRows" || op === "removeColumns";
   const stale = preview !== null && preview.revision !== meta.revision;
@@ -89,24 +105,30 @@ export function RepairDialog({ onClose }: { onClose: () => void }) {
   });
 
   const runPreview = async () => {
+    const request = ++previewRequest.current;
+    setPreview(null);
     setError(null);
     try {
-      setPreview(await api.previewRepair(meta.id, buildSpec(), meta.revision));
+      const next = await api.previewRepair(meta.id, buildSpec(), meta.revision);
+      if (previewRequest.current === request) setPreview(next);
     } catch (e) {
-      setError(String(e));
+      if (previewRequest.current === request) setError(String(e));
     }
   };
 
   const apply = async () => {
     if (!preview) return;
+    const request = previewRequest.current;
     setWorking(true);
     setError(null);
     try {
-      await api.applyRepair(meta.id, buildSpec(), preview.revision);
-      await refresh();
-      onClose();
+      const updated = await api.applyRepair(meta.id, buildSpec(), preview.revision);
+      const stillOpen = request === previewRequest.current;
+      if (applyUpdate(meta, updated) && stillOpen) onClose();
     } catch (e) {
-      setError(String(e));
+      if (request === previewRequest.current && useStore.getState().activeId === meta.id)
+        setError(String(e));
+      else useStore.getState().setError(String(e));
     } finally {
       setWorking(false);
     }
@@ -130,7 +152,7 @@ export function RepairDialog({ onClose }: { onClose: () => void }) {
           </button>
           <button
             onClick={() => void runPreview()}
-            disabled={columns.length === 0 || readOnly}
+            disabled={working || columns.length === 0 || readOnly}
             title={readOnly ? "Read-only (indexed) document" : undefined}
             className={btnGhost}
           >
