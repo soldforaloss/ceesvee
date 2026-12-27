@@ -35,7 +35,7 @@ xdotool windowfocus "$win"
 verify_cell() {
   for attempt in {1..60}; do
     kill -0 "$pid"
-    xdotool key Escape mousemove --window "$win" 114 169 click 1 key ctrl+c
+    xdotool key Escape sleep 0.15 mousemove --window "$win" 114 169 click 1 sleep 0.15 key ctrl+c
     sleep 0.6
     if [[ $(timeout 2 xclip -selection clipboard -out 2>/dev/null) == "$1" ]]; then return; fi
   done
@@ -112,17 +112,23 @@ verify_cell Portland
 xdotool key ctrl+shift+t
 verify_cell Correct
 edit_selected() {
-  xdotool key Escape key F2
+  # Escape clears the grid selection. Keep the verified cell selected for F2.
+  xdotool key F2
   sleep 0.6
-  xdotool key ctrl+a
-  xdotool type --delay 40 "$1"
-  xdotool key "$2"
+  # Confirm that Select All reaches the text editor rather than the whole grid.
+  printf 'waiting for editor' | xclip -selection clipboard -in
+  xdotool key ctrl+a key ctrl+c
+  sleep 0.3
+  printf '%s' "$1" | cmp - <(timeout 3 xclip -selection clipboard -out)
+  xdotool type --delay 40 "$2"
+  xdotool key "$3"
   sleep 0.6
 }
-edit_selected London ctrl+Return
+edit_selected Correct London ctrl+Return
+verify_cell London
 xdotool key ctrl+Tab
 verify_cell Portland
-edit_selected Tokyo ctrl+alt+s
+edit_selected Portland Tokyo ctrl+alt+s
 printf 'City\tPeople\nTokyo\t123\nSeoul\t500\n' > first-saved
 printf 'City,People\nLondon,1\n' > second-saved
 for attempt in {1..20}; do
