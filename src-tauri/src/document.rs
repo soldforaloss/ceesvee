@@ -1105,9 +1105,9 @@ impl Document {
     ) -> AppResult<()> {
         match &self.backing {
             Backing::Memory => {
-                let end = range.end.min(self.rows.len());
-                for i in range.start.min(end)..end {
-                    if !f(i, &self.rows[i])? {
+                let rows = self.rows.iter().enumerate().take(range.end);
+                for (i, row) in rows.skip(range.start) {
+                    if !f(i, row)? {
                         return Ok(());
                     }
                 }
@@ -3120,10 +3120,7 @@ impl Document {
     }
 
     fn touch_all_columns(&mut self) {
-        let rev = self.revision;
-        for r in &mut self.col_revisions {
-            *r = rev;
-        }
+        self.col_revisions.fill(self.revision);
     }
 
     fn check_cell(&self, row: usize, col: usize) -> AppResult<()> {
@@ -4209,6 +4206,27 @@ mod tests {
         assert_eq!(d.cell(0, 0), "Ada Lovelace");
         assert_eq!(d.cell(1, 0), "Bob Ray");
         assert!(!d.can_undo(), "split+fill was a single operation");
+    }
+
+    #[test]
+    fn memory_row_visits_keep_absolute_positions_and_stop_at_bounds() {
+        let d = doc_from("id\na\nb\nc\nd", true);
+        let mut seen = Vec::new();
+        d.visit_rows(1..usize::MAX, &mut |i, row| {
+            seen.push((i, row[0].clone()));
+            Ok(i < 2)
+        })
+        .unwrap();
+        assert_eq!(seen, [(1, "b".to_owned()), (2, "c".to_owned())]);
+        seen.clear();
+        d.visit_rows(2..3, &mut |i, row| {
+            seen.push((i, row[0].clone()));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(seen, [(2, "c".to_owned())]);
+        d.visit_rows(5..10, &mut |_, _| panic!("past the last row"))
+            .unwrap();
     }
 
     #[test]
